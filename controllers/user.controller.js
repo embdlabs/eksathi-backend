@@ -128,7 +128,7 @@ const updateUser = async (req, res) => {
   const userData = req.body;
 
   // Modified: Get image URL from local file instead of AWS S3
-  const imageLink = req?.file?.url || req.body.avatar_url; // Use file.url from local storage
+  let imageLink = req?.file?.url || req.body.avatar_url; // Use file.url from local storage
   const columnsToUpdate = [];
 
   // Check if user email is available to update
@@ -154,24 +154,65 @@ const updateUser = async (req, res) => {
     const phoneDigits = String(userData.contact).replace(/\D/g, "").slice(0, 15);
     columnsToUpdate.push({ column: "phone", value: phoneDigits });
   }
-  if (imageLink) {
-    columnsToUpdate.push({ column: "avatar_url", value: imageLink });
-  }
 
-  if (columnsToUpdate.length === 0) {
+  if (columnsToUpdate.length === 0 && !imageLink) {
     return res
       .status(400)
       .json({ success: false, message: "No data provided for update" });
   }
 
   try {
-    // First, get the old avatar URL to delete the file if it exists
-    const getOldAvatarQuery = "SELECT id, avatar_url FROM users WHERE email = ?";
+    // First, get the old avatar URL + role for compliance photo rules
+    const getOldAvatarQuery =
+      "SELECT id, avatar_url, role FROM users WHERE email = ?";
 
-    mysqlcon.query(getOldAvatarQuery, [email], (err, oldResults) => {
+    mysqlcon.query(getOldAvatarQuery, [email], async (err, oldResults) => {
       if (err) {
         console.error("Error fetching old user data:", err);
         return res.status(500).json({ message: "Internal Server Error" });
+      }
+
+      const role = String(oldResults[0]?.role || "").toLowerCase();
+      // Pure students: preset avatar_url only (no file upload)
+      if (role === "student" && req.file) {
+        let offers = false;
+        try {
+          const [prof] = await mysqlcon.promise().query(
+            `SELECT offers_teaching, dob FROM user_profiles WHERE user_id = ? LIMIT 1`,
+            [oldResults[0]?.id]
+          );
+          offers =
+            prof[0]?.offers_teaching === 1 ||
+            prof[0]?.offers_teaching === true ||
+            prof[0]?.offers_teaching === "1";
+          const { getAgeFromDob } = require("../utils/profilePrivacy");
+          const age = getAgeFromDob(prof[0]?.dob);
+          if (offers && (age === null || age < 18)) {
+            return res.status(403).json({
+              message: "Dual teaching requires age 18+. Live photo not allowed.",
+            });
+          }
+          if (!offers) {
+            return res.status(403).json({
+              message:
+                "Students cannot upload photos. Choose a gender avatar instead.",
+            });
+          }
+        } catch (e) {
+          console.error("photo compliance check:", e?.message || e);
+          return res.status(403).json({
+            message: "Students cannot upload photos. Choose a gender avatar instead.",
+          });
+        }
+      }
+
+      if (imageLink) {
+        columnsToUpdate.push({ column: "avatar_url", value: imageLink });
+      }
+      if (columnsToUpdate.length === 0) {
+        return res
+          .status(400)
+          .json({ success: false, message: "No data provided for update" });
       }
 
       // Prepare the update query
@@ -250,17 +291,20 @@ const EDUCATION_ENUM = new Set([
   "Doctorate",
 ]);
 
+const {
+  UNIFIED_CLASS_OPTIONS,
+  UNIFIED_SUBJECT_OPTIONS,
+  STANDARD_CLASS_OPTIONS,
+  mapClassToEducationEnum: mapClassToEducationEnumShared,
+  expandClassFilterValues,
+  sortClassOptions,
+  normalizeClassLabel,
+} = require("../utils/classSubjectOptions");
+
 const mapClassToEducationEnum = (classname) => {
+  const mapped = mapClassToEducationEnumShared(classname);
+  if (mapped) return mapped;
   const c = String(classname || "").trim();
-  const n = Number(c);
-  if (!Number.isNaN(n) && n >= 1 && n <= 7) return "Below 8th Standard";
-  if (n === 8) return "8th Standard";
-  if (n === 9) return "9th Standard";
-  if (n === 10) return "High School";
-  if (n === 11 || n === 12) return "Intermediate";
-  if (c === "Graduation") return "Graduation";
-  if (c === "Post Graduation") return "Post Graduation";
-  if (c === "Diploma" || c === "Freelancing Course") return "Diploma";
   if (EDUCATION_ENUM.has(c)) return c;
   return null;
 };
@@ -356,6 +400,34 @@ const updateUserProfile = async (req, res) => {
         : 0;
   }
 
+  // Optional provider fees (not used in Experts search)
+  if (userData.fee_amount !== undefined) {
+    const n = Number(userData.fee_amount);
+    profileUpdates.fee_amount =
+      userData.fee_amount === "" || userData.fee_amount === null || Number.isNaN(n)
+        ? null
+        : n;
+  }
+  if (userData.fee_unit !== undefined) {
+    const allowed = new Set(["per_hour", "per_month", "per_session"]);
+    const u = String(userData.fee_unit || "").toLowerCase();
+    profileUpdates.fee_unit = allowed.has(u) ? u : null;
+  }
+
+  // Student parent / guardian details
+  if (userData.father_name !== undefined) {
+    const v = String(userData.father_name || "").trim();
+    profileUpdates.father_name = v ? v.slice(0, 100) : null;
+  }
+  if (userData.mother_name !== undefined) {
+    const v = String(userData.mother_name || "").trim();
+    profileUpdates.mother_name = v ? v.slice(0, 100) : null;
+  }
+  if (userData.parent_phone !== undefined) {
+    const digits = String(userData.parent_phone || "").replace(/\D/g, "").slice(0, 15);
+    profileUpdates.parent_phone = digits || null;
+  }
+
   // -------- Collect users updates --------
   const userUpdates = {};
   if (userData.fname) userUpdates.first_name = userData.fname;
@@ -399,7 +471,25 @@ const updateUserProfile = async (req, res) => {
     userUpdates.bio = `Hello! My name is ${userData.fname} ${userData.lname}, and I am excited to share a little bit about myself. I am currently in ${userData.education} at ${userData.institute}. I believe that education is a journey of self-discovery and growth, and I am eager to make the most of my time as a student.`;
   }
 
+  // Dual role: students need age ≥ 18 (DOB required)
+  if (profileUpdates.offers_teaching === 1) {
+    const { getAgeFromDob } = require("../utils/profilePrivacy");
+    const dob = userData.dob || profileUpdates.dob;
+    const age = getAgeFromDob(dob);
+    if (age === null || age < 18) {
+      return res.status(403).json({
+        message:
+          "Dual teaching role requires date of birth and age 18 or older.",
+      });
+    }
+  }
+
   try {
+    const { ensureFeeColumns } = require("../utils/ensureFeeColumns");
+    const { ensureParentColumns } = require("../utils/ensureParentColumns");
+    await ensureFeeColumns();
+    await ensureParentColumns();
+
     // -------- Update user_profiles (await so ENUM errors are not silent 200s) --------
     if (Object.keys(profileUpdates).length > 0) {
       try {
@@ -858,6 +948,11 @@ const getUser = async (req, res) => {
           up.selectedSubjects,
           up.teachingClasses,
           COALESCE(up.offers_teaching, 0) AS offers_teaching,
+          up.fee_amount,
+          up.fee_unit,
+          up.father_name,
+          up.mother_name,
+          up.parent_phone,
           up.website_url,
           up.twitter_link,
           up.facebook_link,
@@ -997,6 +1092,12 @@ const getUser = async (req, res) => {
             userData.offers_teaching === true ||
             userData.offers_teaching === "1"
         ),
+        fee_amount:
+          userData.fee_amount != null ? Number(userData.fee_amount) : null,
+        fee_unit: userData.fee_unit || null,
+        father_name: userData.father_name || null,
+        mother_name: userData.mother_name || null,
+        parent_phone: userData.parent_phone || null,
         address: {
           address_line_1: userData.address_line_1,
           address_line_2: userData.address_line_2,
@@ -1034,7 +1135,24 @@ const getUser = async (req, res) => {
       },
     };
 
-    res.status(200).json(user);
+    let connectionStatus = null;
+    const viewerId = req.user?.id;
+    if (viewerId && String(viewerId) !== String(userId)) {
+      try {
+        const { getConnectionStatus } = require("../service/utilities.service");
+        connectionStatus = await getConnectionStatus(viewerId, userId);
+      } catch (_) {
+        connectionStatus = null;
+      }
+    }
+    const { sanitizePublicProfile } = require("../utils/profilePrivacy");
+    const safe = sanitizePublicProfile(user, {
+      viewerId,
+      viewerRole: req.user?.role,
+      connectionStatus,
+    });
+
+    res.status(200).json(safe);
   } catch (err) {
     console.error("Error in getUser:", err);
     res.status(500).json({
@@ -1091,6 +1209,11 @@ const getUserByUsername = async (req, res) => {
             up.selectedSubjects,
             up.teachingClasses,
             COALESCE(up.offers_teaching, 0) AS offers_teaching,
+            up.fee_amount,
+            up.fee_unit,
+            up.father_name,
+            up.mother_name,
+            up.parent_phone,
             up.website_url,
             up.twitter_link,
             up.facebook_link,
@@ -1198,6 +1321,12 @@ const getUserByUsername = async (req, res) => {
               rows[0].offers_teaching === true ||
               rows[0].offers_teaching === "1"
           ),
+          fee_amount:
+            rows[0].fee_amount != null ? Number(rows[0].fee_amount) : null,
+          fee_unit: rows[0].fee_unit || null,
+          father_name: rows[0].father_name || null,
+          mother_name: rows[0].mother_name || null,
+          parent_phone: rows[0].parent_phone || null,
           address: {
             address_line_1: rows[0].address_line_1,
             address_line_2: rows[0].address_line_2,
@@ -1247,7 +1376,26 @@ const getUserByUsername = async (req, res) => {
         : [];
       user.research = user.research ? user.research.split(", ") : [];
 
-      res.status(200).json(user);
+      const viewerId = req.user?.id || currentUser;
+      let connectionStatus = user.connectionStatus;
+      if (
+        viewerId &&
+        String(viewerId) !== String(rows[0].id) &&
+        !connectionStatus
+      ) {
+        connectionStatus = await getConnectionStatus(
+          viewerId,
+          rows[0].id
+        ).catch(() => null);
+      }
+      const { sanitizePublicProfile } = require("../utils/profilePrivacy");
+      const safe = sanitizePublicProfile(user, {
+        viewerId,
+        viewerRole: req.user?.role,
+        connectionStatus,
+      });
+
+      res.status(200).json(safe);
     });
   } catch (err) {
     console.error(err);
@@ -2507,17 +2655,7 @@ const getUsers = async (req, res) => {
     }
 
     if (hasValue(classFilter)) {
-      const classVal = String(classFilter).trim();
-      // Also match range buckets like "6-9" when filtering by a single class "7"
-      const rangeMatches = [];
-      if (/^\d+$/.test(classVal)) {
-        const n = Number(classVal);
-        ["1-5", "6-8", "6-9", "9-10", "11-12"].forEach((range) => {
-          const [a, b] = range.split("-").map(Number);
-          if (n >= a && n <= b) rangeMatches.push(range);
-        });
-      }
-      const matchValues = [classVal, ...rangeMatches];
+      const matchValues = expandClassFilterValues(classFilter);
       const orParts = matchValues
         .map(
           () => `(
@@ -2874,16 +3012,7 @@ const getAllTeacher = async (req, res) => {
     }
 
     if (prefClass) {
-      const classVal = prefClass;
-      const rangeMatches = [];
-      if (/^\d+$/.test(classVal)) {
-        const n = Number(classVal);
-        ["1-5", "6-8", "6-9", "9-10", "11-12"].forEach((range) => {
-          const [a, b] = range.split("-").map(Number);
-          if (n >= a && n <= b) rangeMatches.push(range);
-        });
-      }
-      const matchValues = [classVal, ...rangeMatches];
+      const matchValues = expandClassFilterValues(prefClass);
       const classOr = matchValues
         .map(
           () => `(
@@ -4039,46 +4168,7 @@ const getCities = async (req, res) => {
   }
 };
 
-/** Canonical school/career class labels — kept in sync for Experts, Search Tutor, profile. */
-const STANDARD_CLASS_OPTIONS = [
-  "Nursery",
-  "LKG",
-  "UKG",
-  "1",
-  "2",
-  "3",
-  "4",
-  "5",
-  "6",
-  "7",
-  "8",
-  "9",
-  "10",
-  "11",
-  "12",
-  "Graduation",
-  "Post Graduation",
-  "Diploma",
-  "Freelancing Course",
-];
-
-const sortClassOptions = (list) => {
-  const rank = (c) => {
-    const s = String(c || "").trim();
-    const i = STANDARD_CLASS_OPTIONS.indexOf(s);
-    if (i >= 0) return i;
-    if (/^\d+$/.test(s)) return 100 + Number(s);
-    return 1000;
-  };
-  return [...new Set(list.map((c) => String(c).trim()).filter(Boolean))].sort(
-    (a, b) => {
-      const ra = rank(a);
-      const rb = rank(b);
-      if (ra !== rb) return ra - rb;
-      return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-    }
-  );
-};
+/** Class lists come from utils/classSubjectOptions (UNIFIED_CLASS_OPTIONS). */
 
 const getTeachingClasses = async (req, res) => {
   try {
@@ -4100,8 +4190,11 @@ const getTeachingClasses = async (req, res) => {
       .map((row) => row.class_name && row.class_name.trim())
       .filter(Boolean);
 
-    // Merge DB subject classes with standard 1–12 / Nursery so Search Tutor & Experts stay in sync
-    const classes = sortClassOptions([...STANDARD_CLASS_OPTIONS, ...fromDb]);
+    // Unified platform list first; normalize legacy DB labels into the same set
+    const classes = sortClassOptions([
+      ...UNIFIED_CLASS_OPTIONS,
+      ...fromDb.map((c) => normalizeClassLabel(c)),
+    ]);
 
     return res.status(200).json({ success: true, classes });
   } catch (error) {
@@ -4212,10 +4305,17 @@ const getSubjects = async (req, res) => {
 
     const rows = result.data;
 
-    // Clean + unique subjects
+    // Unified platform subjects first, then any extra DB subjects
+    const fromDb = rows
+      .map((row) => row.subject && row.subject.trim())
+      .filter(Boolean);
     const subjects = [
-      ...new Set(
-        rows.map((row) => row.subject && row.subject.trim()).filter(Boolean),
+      ...UNIFIED_SUBJECT_OPTIONS,
+      ...fromDb.filter(
+        (s) =>
+          !UNIFIED_SUBJECT_OPTIONS.some(
+            (u) => u.toLowerCase() === String(s).toLowerCase()
+          )
       ),
     ];
 

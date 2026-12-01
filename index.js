@@ -51,6 +51,8 @@ const { ensureMessagesColumns } = require("./utils/ensureMessagesColumns");
 const {
   ensureTutorConnectDefaults,
 } = require("./utils/ensureTutorConnect");
+const { ensureFeeColumns } = require("./utils/ensureFeeColumns");
+const { ensureParentColumns } = require("./utils/ensureParentColumns");
 ensureOffersTeachingColumn();
 ensureUsersColumns().catch((err) =>
   console.error("ensureUsersColumns boot:", err?.message || err)
@@ -64,6 +66,12 @@ ensureMessagesColumns().catch((err) =>
 // Drop tutors.email UNIQUE + ensure posted_by_user_id (don't wait for first POST)
 ensureTutorConnectDefaults().catch((err) =>
   console.error("ensureTutorConnectDefaults boot:", err?.message || err)
+);
+ensureFeeColumns().catch((err) =>
+  console.error("ensureFeeColumns boot:", err?.message || err)
+);
+ensureParentColumns().catch((err) =>
+  console.error("ensureParentColumns boot:", err?.message || err)
 );
 
 const endpoint =

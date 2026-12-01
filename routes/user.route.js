@@ -36,7 +36,10 @@ const {
 // const {
 //   getSuggestedExperts,
 // } = require("../controllers/userExperts.controller");
-const { routeVerifierJwt } = require("../service/auth.service");
+const {
+  routeVerifierJwt,
+  optionalRouteVerifierJwt,
+} = require("../service/auth.service");
 const { upload, ImageReduce } = require("../utils/upload");
 
 const trackActivity = require('../middleware/trackActivity');
@@ -90,7 +93,11 @@ UserRouter.post("/suggested/experts", getSuggestedExperts);
 
 UserRouter.get("/user-profile/:id",  getUserProfile);
 UserRouter.get("/recent/experts", getRecentUsers);
-UserRouter.get("/profile/:username", getUserByUsername);
+UserRouter.get(
+  "/profile/:username",
+  optionalRouteVerifierJwt,
+  getUserByUsername
+);
 UserRouter.get("/profile-completion/:userId", getProfileCompletion);
 
 // Profile views (LinkedIn-style); tables auto-created on first use
@@ -124,14 +131,13 @@ UserRouter.get('/checkConnection', checkConnectionStatus)
 
 UserRouter.put(
   "/:email",
+  routeVerifierJwt,
   upload.single("profile_pic"),
   ImageReduce(200, "profile"),
   updateUser
 );
 
-UserRouter.put("/:email",routeVerifierJwt,updateUser);
-
-UserRouter.get("/:id", getUser);
+UserRouter.get("/:id", optionalRouteVerifierJwt, getUser);
 
 UserRouter.get('/surveys', getUserSurveyResponse);
 

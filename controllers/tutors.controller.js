@@ -65,7 +65,24 @@ const getTutors = async (req, res) => {
 
     // Never expose email/phone on the list — reveal via POST /:tutorId/view { viewType: contact }
     const role = String(req.user?.role || "").toLowerCase();
-    const canRevealContact = role === "teacher" || role === "professional";
+    let canRevealContact = role === "teacher" || role === "professional";
+    if (!canRevealContact && role === "student" && req.user?.id) {
+      try {
+        const { getAgeFromDob } = require("../utils/profilePrivacy");
+        const [prof] = await mysqlcon.promise().query(
+          `SELECT offers_teaching, dob FROM user_profiles WHERE user_id = ? LIMIT 1`,
+          [req.user.id]
+        );
+        const offers =
+          prof[0]?.offers_teaching === 1 ||
+          prof[0]?.offers_teaching === true ||
+          prof[0]?.offers_teaching === "1";
+        const age = getAgeFromDob(prof[0]?.dob);
+        canRevealContact = offers && age !== null && age >= 18;
+      } catch (_) {
+        canRevealContact = false;
+      }
+    }
     const viewerId = req.user?.id ? Number(req.user.id) : null;
 
     const rows = (result.data || []).map((t) => {
@@ -869,13 +886,32 @@ const SendTutorConnect = async (req, res) => {
     const tutorId = parseInt(req.params.tutorId, 10);
     const senderUserId = req.user?.id;
 
-    // Only verified Teachers / Professionals may reach out
+    // Teachers / Professionals / dual students (18+) may reach out
     const senderRole = String(req.user?.role || "").toLowerCase();
-    if (senderRole !== "teacher" && senderRole !== "professional") {
+    let canContact =
+      senderRole === "teacher" || senderRole === "professional";
+    if (!canContact && senderRole === "student" && req.user?.id) {
+      try {
+        const { getAgeFromDob } = require("../utils/profilePrivacy");
+        const [prof] = await mysqlcon.promise().query(
+          `SELECT offers_teaching, dob FROM user_profiles WHERE user_id = ? LIMIT 1`,
+          [req.user.id]
+        );
+        const offers =
+          prof[0]?.offers_teaching === 1 ||
+          prof[0]?.offers_teaching === true ||
+          prof[0]?.offers_teaching === "1";
+        const age = getAgeFromDob(prof[0]?.dob);
+        canContact = offers && age !== null && age >= 18;
+      } catch (_) {
+        canContact = false;
+      }
+    }
+    if (!canContact) {
       return res.status(403).json({
         success: false,
         message:
-          "Only verified Teachers and Professionals can contact tutor-need posters.",
+          "Only Teachers, Professionals, and dual students (18+) can contact tutor-need posters.",
       });
     }
 

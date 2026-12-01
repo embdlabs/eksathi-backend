@@ -446,6 +446,8 @@ const InitSocket = () => {
         receiver_role: msg.receiver_role,
         time_to_send: savedMessage?.time_to_send || msg.time_to_send,
         createdAt: savedMessage?.createdAt || savedMessage?.time_to_send || msg.createdAt,
+        // Echo client tempId so sender UI can replace optimistic bubble (no duplicate)
+        tempId: msg.tempId || undefined,
       };
 
       console.log("📤 Prepared message to send:", messageToSend);
