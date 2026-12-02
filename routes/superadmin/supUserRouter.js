@@ -14,8 +14,10 @@ const {
   getAllSubjectAndClass,
 
 } = require("../../controllers/admin/userController");
+const { getAllRatingComments } = require("../../controllers/ratings.controller");
 
 supUserRouter.get("/", getUsers);
+supUserRouter.get("/rating-comments", getAllRatingComments);
 supUserRouter.get("/latest", latestusers);
 supUserRouter.post("/", createUser);
 supUserRouter.put("/update/:id", updateUser);

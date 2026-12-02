@@ -126,7 +126,10 @@ async function saveGyaniRating({ raterId, rateeId, rating, comment, answerMeta }
   return { status: 200, body: { message: "Rating saved successfully." } };
 }
 
-/** Public list of reviews (with comment) for a provider profile. */
+/**
+ * Public list of star ratings for a profile.
+ * Review comments are omitted for everyone except superadmin (monitoring only).
+ */
 const getProviderReviews = async (req, res) => {
   try {
     const rateeId = Number(req.params.userId);
@@ -134,6 +137,8 @@ const getProviderReviews = async (req, res) => {
       return res.status(400).json({ error: "Invalid user id" });
     }
     await ensureRatingCommentColumn();
+    const isSuperAdmin =
+      String(req.user?.role || "").toLowerCase() === "superadmin";
     const rows = await queryAsync(
       `SELECT r.id, r.rating, r.comment, r.createdAt, r.updatedAt,
               u.id AS rater_id, u.first_name, u.last_name, u.username, u.avatar_url
@@ -146,19 +151,96 @@ const getProviderReviews = async (req, res) => {
        ) latest ON r.id = latest.max_id
        INNER JOIN users u ON u.id = r.user_id
        WHERE r.rated_user_id = ?
-         AND r.comment IS NOT NULL
-         AND TRIM(r.comment) <> ''
+         AND r.is_rated = 1
        ORDER BY COALESCE(r.updatedAt, r.createdAt) DESC
        LIMIT 40`,
       [rateeId, rateeId]
     );
+    const results = (rows || []).map((row) => {
+      if (isSuperAdmin) return row;
+      const { comment, ...publicRow } = row;
+      return publicRow;
+    });
+    return res.json({
+      success: true,
+      results,
+      count: results.length,
+      commentsVisible: isSuperAdmin,
+    });
+  } catch (err) {
+    console.error("getProviderReviews:", err);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+};
+
+/** Superadmin-only: all rating comments for moderation/monitoring. */
+const getAllRatingComments = async (req, res) => {
+  try {
+    await ensureRatingCommentColumn();
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
+    const offset = (page - 1) * limit;
+    const search = String(req.query.search || "").trim();
+
+    const where = [
+      `r.comment IS NOT NULL`,
+      `TRIM(r.comment) <> ''`,
+    ];
+    const params = [];
+    if (search) {
+      where.push(`(
+        r.comment LIKE ?
+        OR rater.first_name LIKE ?
+        OR rater.last_name LIKE ?
+        OR rater.username LIKE ?
+        OR ratee.first_name LIKE ?
+        OR ratee.last_name LIKE ?
+        OR ratee.username LIKE ?
+      )`);
+      const like = `%${search}%`;
+      params.push(like, like, like, like, like, like, like);
+    }
+
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const countRows = await queryAsync(
+      `SELECT COUNT(*) AS total
+       FROM ratings r
+       INNER JOIN users rater ON rater.id = r.user_id
+       INNER JOIN users ratee ON ratee.id = r.rated_user_id
+       ${whereSql}`,
+      params
+    );
+    const rows = await queryAsync(
+      `SELECT r.id, r.rating, r.comment, r.createdAt, r.updatedAt,
+              r.user_id AS rater_id,
+              rater.first_name AS rater_first_name,
+              rater.last_name AS rater_last_name,
+              rater.username AS rater_username,
+              rater.role AS rater_role,
+              r.rated_user_id AS ratee_id,
+              ratee.first_name AS ratee_first_name,
+              ratee.last_name AS ratee_last_name,
+              ratee.username AS ratee_username,
+              ratee.role AS ratee_role
+       FROM ratings r
+       INNER JOIN users rater ON rater.id = r.user_id
+       INNER JOIN users ratee ON ratee.id = r.rated_user_id
+       ${whereSql}
+       ORDER BY COALESCE(r.updatedAt, r.createdAt) DESC
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), parseInt(offset, 10)]
+    );
+
     return res.json({
       success: true,
       results: rows || [],
       count: (rows || []).length,
+      total: Number(countRows?.[0]?.total) || 0,
+      page,
+      limit,
     });
   } catch (err) {
-    console.error("getProviderReviews:", err);
+    console.error("getAllRatingComments:", err);
     return res.status(500).json({ error: "Internal server error" });
   }
 };
@@ -245,6 +327,7 @@ module.exports = {
   postUserRating,
   postRatingDirect,
   getProviderReviews,
+  getAllRatingComments,
   updateRating,
   saveGyaniRating,
 };
