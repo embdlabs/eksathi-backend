@@ -206,14 +206,25 @@ const ensureTutoringPartnerTables = async () => {
     console.warn("ensureTutoringPartners teaching_mode:", e?.message || e);
   }
 
-  await seedDummyTutoringPartners(p);
+  // Never auto-seed demo partners on boot (especially production).
+  // Local-only: call seedDummyTutoringPartners() explicitly when needed.
 
   ensured = true;
   console.log("[ensureTutoringPartners] tables ready");
 };
 
-/** Seed a few Active+discoverable partners when the directory is empty (local MVP demo). */
-async function seedDummyTutoringPartners(p) {
+/**
+ * Seed a few Active+discoverable partners when the directory is empty.
+ * Local/dev only — never runs when NODE_ENV=production.
+ */
+async function seedDummyTutoringPartners(p = mysqlcon.promise()) {
+  const env = String(process.env.NODE_ENV || "").toLowerCase();
+  if (env === "production") {
+    console.warn(
+      "[ensureTutoringPartners] seedDummyTutoringPartners skipped (production)"
+    );
+    return;
+  }
   try {
     const [cntRows] = await p.query(
       `SELECT COUNT(*) AS c FROM tutoring_partners
