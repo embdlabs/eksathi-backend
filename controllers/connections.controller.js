@@ -529,10 +529,37 @@ const checkConnectionStatus = async (req, res) => {
         }
 
         if (results.length === 0) {
-          return res.status(200).json({
-            message: "No connection found",
-            connectionStatus: "none",
-          });
+          // Tutors-tab completed listing still allows messaging even without connections row
+          mysqlcon
+            .promise()
+            .query(
+              `SELECT id FROM tutors
+               WHERE connectionStatus = 'completed'
+                 AND (
+                   (posted_by_user_id = ? AND requester_id = ?)
+                   OR (posted_by_user_id = ? AND requester_id = ?)
+                 )
+               LIMIT 1`,
+              [userId, otherUserId, otherUserId, userId]
+            )
+            .then(([tutorRows]) => {
+              const tutorMessaging = Boolean(tutorRows?.length);
+              return res.status(200).json({
+                message: tutorMessaging
+                  ? "Tutor listing connection"
+                  : "No connection found",
+                connectionStatus: tutorMessaging ? "accepted" : "none",
+                messagingAllowed: tutorMessaging,
+              });
+            })
+            .catch(() =>
+              res.status(200).json({
+                message: "No connection found",
+                connectionStatus: "none",
+                messagingAllowed: false,
+              })
+            );
+          return;
         }
 
         const connection = results[0];
@@ -553,33 +580,50 @@ const checkConnectionStatus = async (req, res) => {
         }
 
         // Attach hide privacy (does not change accepted status — reconnect blocked)
+        // Also allow messaging when Tutors-tab listing is already completed between them
+        const respond = async (extra = {}) => {
+          let tutorMessaging = false;
+          try {
+            const [tutorRows] = await mysqlcon.promise().query(
+              `SELECT id FROM tutors
+               WHERE connectionStatus = 'completed'
+                 AND (
+                   (posted_by_user_id = ? AND requester_id = ?)
+                   OR (posted_by_user_id = ? AND requester_id = ?)
+                 )
+               LIMIT 1`,
+              [userId, otherUserId, otherUserId, userId]
+            );
+            tutorMessaging = Boolean(tutorRows?.length);
+          } catch (_) {
+            tutorMessaging = false;
+          }
+          const isHidden = Boolean(extra.isHidden);
+          const accepted = connection.status === "accepted";
+          return res.status(200).json({
+            message: "Connection found",
+            connection: connection,
+            connectionId: connection.id,
+            connectionStatus: status,
+            relationship: relationship,
+            isHidden,
+            hiddenBy: extra.hiddenBy || null,
+            canUnhide: extra.canUnhide || false,
+            messagingAllowed: (accepted || tutorMessaging) && !isHidden,
+          });
+        };
+
         getHideBetweenUsers(userId, otherUserId)
           .then((hideRow) => {
             const isHidden = Boolean(hideRow?.hidden_by);
-            return res.status(200).json({
-              message: "Connection found",
-              connection: connection,
-              connectionId: connection.id,
-              connectionStatus: status,
-              relationship: relationship,
+            return respond({
               isHidden,
               hiddenBy: hideRow?.hidden_by || null,
               canUnhide:
                 isHidden && String(hideRow?.hidden_by) === String(userId),
-              messagingAllowed:
-                connection.status === "accepted" && !isHidden,
             });
           })
-          .catch(() =>
-            res.status(200).json({
-              message: "Connection found",
-              connection: connection,
-              connectionId: connection.id,
-              connectionStatus: status,
-              relationship: relationship,
-              messagingAllowed: connection.status === "accepted",
-            })
-          );
+          .catch(() => respond({}));
       }
     );
   } catch (error) {
@@ -738,6 +782,26 @@ const actionConnection = async (req, res) => {
                 ).catch(() => {});
               } catch (_) { /* ignore */ }
 
+              // If this accept came from a tutor-need Connect, complete that listing
+              try {
+                mysqlcon.query(
+                  `UPDATE tutors
+                   SET connectionStatus = 'completed'
+                   WHERE connectionStatus = 'pending'
+                     AND (
+                       (requester_id = ? AND posted_by_user_id = ?)
+                       OR (requester_id = ? AND posted_by_user_id = ?)
+                     )`,
+                  [
+                    connection.sender_id,
+                    connection.receiver_id,
+                    connection.receiver_id,
+                    connection.sender_id,
+                  ],
+                  () => {}
+                );
+              } catch (_) { /* ignore */ }
+
               return res.status(200).json({
                 message: "Connection request has been accepted successfully",
                 connectionId: connectionId,
@@ -757,6 +821,26 @@ const actionConnection = async (req, res) => {
                   .status(500)
                   .json({ message: "Internal Server Error" });
               }
+
+              // Reset matching tutor-need listing so another teacher can connect
+              try {
+                mysqlcon.query(
+                  `UPDATE tutors
+                   SET connectionStatus = 'process', requester_id = NULL
+                   WHERE connectionStatus = 'pending'
+                     AND (
+                       (requester_id = ? AND posted_by_user_id = ?)
+                       OR (requester_id = ? AND posted_by_user_id = ?)
+                     )`,
+                  [
+                    connection.sender_id,
+                    connection.receiver_id,
+                    connection.receiver_id,
+                    connection.sender_id,
+                  ],
+                  () => {}
+                );
+              } catch (_) { /* ignore */ }
 
               return res.status(200).json({
                 message: "Connection request has been rejected successfully",

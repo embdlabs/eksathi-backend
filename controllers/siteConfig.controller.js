@@ -7,7 +7,7 @@ const ADMIN_MENU_FILE = path.join(__dirname, "..", "config", "admin-menu.json");
 const DEFAULT_NAV = {
   experts: true,
   wall: true,
-  blogs: true,
+  blogs: false,
   institutes: true,
   jobs: true,
 };
@@ -27,7 +27,7 @@ function normalizeNav(raw) {
   return {
     experts: src.experts !== false,
     wall: src.wall !== false,
-    blogs: src.blogs !== false,
+    blogs: src.blogs === true,
     institutes: src.institutes !== false,
     jobs: src.jobs !== false,
   };

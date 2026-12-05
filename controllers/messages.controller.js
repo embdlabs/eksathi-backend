@@ -21,24 +21,15 @@ const saveMsg = async (msg) => {
       : String(messageContent || "")
   );
 
-  let senderField = null;
-  let receiverField = null;
+  const normalizeRole = (role) => String(role || "").toLowerCase().trim();
+  const senderRole = normalizeRole(msg.sender_role);
+  const receiverRole = normalizeRole(msg.receiver_role);
 
-  if (
-    msg.sender_role === "student" ||
-    msg.sender_role === "teacher" ||
-    msg.sender_role === "professional"
-  ) {
-    senderField = "sender_user_id";
-  } else {
-    senderField = "sender_institute_id";
-  }
-
-  if (msg.receiver_role === "institute") {
-    receiverField = "receiver_institute_id";
-  } else {
-    receiverField = "receiver_user_id";
-  }
+  // Any non-institute role is a user — empty/unknown roles used to wrongly hit institutes FK
+  let senderField =
+    senderRole === "institute" ? "sender_institute_id" : "sender_user_id";
+  let receiverField =
+    receiverRole === "institute" ? "receiver_institute_id" : "receiver_user_id";
 
   let senderId = msg.sender;
   if (msg.sender_user_id !== undefined && msg.sender_user_id !== null) {
@@ -94,13 +85,13 @@ const saveMsg = async (msg) => {
       room_id: savedMessage.room_id || msg.room,
       sender: senderId,
       receiver: receiverId,
-      sender_user_id: msg.sender_role !== "institute" ? senderId : null,
-      sender_institute_id: msg.sender_role === "institute" ? senderId : null,
-      receiver_user_id: msg.receiver_role !== "institute" ? receiverId : null,
+      sender_user_id: senderRole !== "institute" ? senderId : null,
+      sender_institute_id: senderRole === "institute" ? senderId : null,
+      receiver_user_id: receiverRole !== "institute" ? receiverId : null,
       receiver_institute_id:
-        msg.receiver_role === "institute" ? receiverId : null,
-      sender_role: msg.sender_role,
-      receiver_role: msg.receiver_role,
+        receiverRole === "institute" ? receiverId : null,
+      sender_role: senderRole || msg.sender_role || "teacher",
+      receiver_role: receiverRole || msg.receiver_role || "student",
       time_to_send: savedMessage.time_to_send,
       createdAt: savedMessage.createdAt,
       updatedAt: savedMessage.updatedAt,
@@ -147,6 +138,13 @@ const getMsg = async (roomId) => {
 
     const formattedMessages = messages.map((msg) => {
       const msgData = msg.toJSON ? msg.toJSON() : msg;
+      // Keep `sender` as a numeric id — FE compares it to userData.id.
+      // Association payload is exposed separately as sender_profile.
+      const senderId =
+        msgData.sender_user_id ||
+        msgData.sender_institute_id ||
+        msgData.sender?.id ||
+        null;
       return {
         id: msgData.id,
         message: msgData.message || "",
@@ -161,7 +159,10 @@ const getMsg = async (roomId) => {
         createdAt: msgData.createdAt,
         updatedAt: msgData.updatedAt,
         is_read: msgData.is_read ? 1 : 0,
-        sender: msgData.sender || null,
+        sender: senderId,
+        receiver:
+          msgData.receiver_user_id || msgData.receiver_institute_id || null,
+        sender_profile: msgData.sender || null,
       };
     });
 
@@ -205,11 +206,7 @@ const getMessagesByUserId = async (req, res) => {
       }
     );
 
-    if (results.length === 0) {
-      return res.status(404).json({ message: "No messages found." });
-    }
-
-    return res.status(200).json(results);
+    return res.status(200).json(results || []);
   } catch (error) {
     console.error("Error fetching messages:", error);
     return res.status(500).json({ error: "Internal Server Error" });
@@ -294,10 +291,154 @@ const deleteChatByRoom = async (req, res) => {
   }
 };
 
+/**
+ * REST send — reliable fallback when socket SEND_MSG does not reach the server.
+ * Auth sender from JWT; deliver realtime + notification best-effort.
+ */
+const sendMessageHttp = async (req, res) => {
+  try {
+    const senderId = req.user?.id;
+    const senderRole = req.user?.role || req.body?.sender_role || "teacher";
+    if (!senderId) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
+
+    const receiverId = req.body?.receiver ?? req.body?.receiver_user_id;
+    if (!receiverId) {
+      return res.status(400).json({ message: "receiver is required" });
+    }
+
+    const receiverRole =
+      req.body?.receiver_role === "institute" ? "institute" : req.body?.receiver_role || "student";
+
+    const room =
+      req.body?.room ||
+      (() => {
+        const a = String(senderId);
+        const b = String(receiverId);
+        const na = Number(a);
+        const nb = Number(b);
+        if (Number.isFinite(na) && Number.isFinite(nb)) {
+          return na <= nb ? `${a}${b}` : `${b}${a}`;
+        }
+        return a <= b ? `${a}${b}` : `${b}${a}`;
+      })();
+
+    const saved = await saveMsg({
+      message: req.body?.message,
+      sender: senderId,
+      receiver: receiverId,
+      sender_user_id: senderRole !== "institute" ? senderId : null,
+      sender_institute_id: senderRole === "institute" ? senderId : null,
+      receiver_user_id: receiverRole !== "institute" ? receiverId : null,
+      receiver_institute_id: receiverRole === "institute" ? receiverId : null,
+      sender_role: senderRole,
+      receiver_role: receiverRole,
+      room,
+      time_to_send: new Date().toISOString(),
+    });
+
+    const messageToSend = {
+      ...saved,
+      tempId: req.body?.tempId || undefined,
+    };
+
+    // Realtime fan-out (same shape as socket SEND_MSG)
+    try {
+      const {
+        getIO,
+        emitToUserId,
+        pushNotificationToUser,
+      } = require("../socket");
+      const io = getIO && getIO();
+      if (io) {
+        if (room) {
+          io.to(String(room)).emit("RECEIVED_MSG", messageToSend);
+        }
+        if (typeof emitToUserId === "function") {
+          emitToUserId(receiverId, "RECEIVED_MSG", messageToSend);
+          emitToUserId(senderId, "RECEIVED_MSG", messageToSend);
+          emitToUserId(senderId, "MESSAGE_SAVED", saved);
+        }
+      }
+
+      try {
+        const {
+          createNotification,
+        } = require("../service/notify");
+        const { messageRoomKeys, isUserInRooms } = require("../socket");
+        const openRooms = [
+          ...(typeof messageRoomKeys === "function"
+            ? messageRoomKeys(senderId, receiverId)
+            : []),
+          room ? String(room) : null,
+        ].filter(Boolean);
+        // Receiver already viewing this chat — no inbox notification
+        if (
+          typeof isUserInRooms === "function" &&
+          isUserInRooms(receiverId, openRooms)
+        ) {
+          /* skip notify */
+        } else {
+          const senderName =
+            [req.user?.first_name, req.user?.last_name]
+              .filter(Boolean)
+              .join(" ")
+              .trim() ||
+            req.user?.username ||
+            "Someone";
+          const preview = String(saved.message || "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 80);
+          const notifMsg = preview
+            ? `${senderName}: ${preview}`
+            : `${senderName} sent you a message`;
+          await createNotification(
+            senderRole === "institute" ? "institute" : senderRole || "teacher",
+            receiverRole === "institute"
+              ? "institute"
+              : receiverRole || "student",
+            senderId,
+            receiverId,
+            10,
+            saved.id || null,
+            notifMsg
+          );
+          pushNotificationToUser?.(receiverId, {
+            message: notifMsg,
+            notification_type: 10,
+            type: 10,
+            content_id: saved.id || null,
+            sender_id: senderId,
+            receiver_id: receiverId,
+            is_read: 0,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      } catch (notifErr) {
+        console.error("sendMessageHttp notify:", notifErr?.message || notifErr);
+      }
+    } catch (rtErr) {
+      console.error("sendMessageHttp realtime:", rtErr?.message || rtErr);
+    }
+
+    return res.status(200).json({ success: true, message: messageToSend });
+  } catch (error) {
+    console.error("sendMessageHttp:", error?.message || error);
+    const status = error?.code === "ABUSIVE_LANGUAGE" ? 400 : 500;
+    return res.status(status).json({
+      success: false,
+      message: error?.message || "Failed to send message",
+    });
+  }
+};
+
 module.exports = {
   saveMsg,
   getMsg,
   getMessagesByUserId,
   getMessagesByRoom,
   deleteChatByRoom,
+  sendMessageHttp,
 };

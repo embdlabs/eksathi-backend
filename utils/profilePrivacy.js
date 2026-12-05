@@ -91,9 +91,9 @@ const sanitizePublicProfile = (user, ctx = {}) => {
       status: user.status,
       phone_verified: phoneVerified,
       email_verified: emailVerified,
-      // verification badges only — no raw contact
+      // Frozen: never student email; parent_phone only when connected
       email: undefined,
-      phone: undefined,
+      phone: connected ? user?.profile?.parent_phone || undefined : undefined,
       profile: {
         first_name: first,
         role: "student",
@@ -105,10 +105,11 @@ const sanitizePublicProfile = (user, ctx = {}) => {
           country: country || undefined,
         },
         offers_teaching: false,
-        // Parent names only after accepted connection for minors
         father_name: connected ? user?.profile?.father_name || undefined : undefined,
         mother_name: connected ? user?.profile?.mother_name || undefined : undefined,
-        parent_phone: undefined,
+        parent_phone: connected
+          ? user?.profile?.parent_phone || undefined
+          : undefined,
       },
       stats: user.stats
         ? { profileViews: user.stats.profileViews ?? user.stats.views }
@@ -120,6 +121,7 @@ const sanitizePublicProfile = (user, ctx = {}) => {
         under18: true,
         allowConnect: true,
         allowMessage: true,
+        contactField: "parent_phone",
       },
     };
   }
@@ -145,15 +147,12 @@ const sanitizePublicProfile = (user, ctx = {}) => {
     }
   }
 
-  // Contact values still stripped unless connected + show_contact
-  const showContact =
-    connected &&
-    (user.show_contact_details === true ||
-      user.show_contact_details === 1 ||
-      user.show_contact_details === "1");
-  if (showContact) {
-    next.email = user.email;
-    next.phone = user.phone;
+  // Frozen student contact: never student email/phone — parent_phone only when connected
+  if (connected) {
+    const parentPhone = user?.profile?.parent_phone || null;
+    next.profile.parent_phone = parentPhone || undefined;
+    next.phone = parentPhone || undefined;
+    next.email = undefined;
   }
 
   return {
@@ -166,6 +165,7 @@ const sanitizePublicProfile = (user, ctx = {}) => {
       under18: false,
       connected,
       schoolVisible: connected,
+      contactField: "parent_phone",
     },
   };
 };

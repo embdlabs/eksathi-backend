@@ -2,16 +2,34 @@ const { mysqlcon } = require("../model/db");
 const { getUserIDByEmail } = require("../service/utilities.service");
 const { ensureEmojiTable } = require("../utils/ensureEmojiTable");
 
-const postEmojiReaction = async (req, res) => {
-    const { email, questionId, emoji, emojiUnified } = req.body;
+const resolveUserId = async (req) => {
+  const fromJwt =
+    req.user?.id ?? req.user?.userId ?? req.user?.user_id ?? null;
+  if (fromJwt != null && fromJwt !== "") return Number(fromJwt);
+  const email = req.body?.email || req.query?.email;
+  if (!email) return null;
+  try {
+    return await getUserIDByEmail(email);
+  } catch (_) {
+    return null;
+  }
+};
 
-    if (!email || !emoji || !questionId) {
+const postEmojiReaction = async (req, res) => {
+    const { questionId, emoji, emojiUnified } = req.body;
+
+    if (!emoji || !questionId) {
         return res.status(400).json({ message: "Emoji reaction details are incomplete" });
     }
 
+    const emojiValue = String(emoji).slice(0, 64);
+    const unifiedValue = emojiUnified
+      ? String(emojiUnified).slice(0, 128)
+      : null;
+
     try {
         await ensureEmojiTable();
-        let userId = await getUserIDByEmail(email);
+        let userId = await resolveUserId(req);
         if (userId) {
             // Get user info for notification
             const [userInfo] = await mysqlcon.promise().query(
@@ -42,7 +60,7 @@ const postEmojiReaction = async (req, res) => {
                 
                 const [updateResult] = await mysqlcon.promise().query(
                     updateSql, 
-                    [emoji, emojiUnified || null, existingReaction[0].id]
+                    [emojiValue, unifiedValue, existingReaction[0].id]
                 );
                 
                 result = {
@@ -59,7 +77,7 @@ const postEmojiReaction = async (req, res) => {
                 
                 const [insertResult] = await mysqlcon.promise().query(
                     insertSql, 
-                    [userId, questionId, emoji, emojiUnified || null]
+                    [userId, questionId, emojiValue, unifiedValue]
                 );
                 
                 result = {
@@ -84,7 +102,7 @@ const postEmojiReaction = async (req, res) => {
             if (question_author_id && question_author_id !== userId) {
                 try {
                     const notification_type = 9; // Emoji reaction type
-                    const message = `${user_name} reacted with ${emoji} to your question: "${question_title}"`;
+                    const message = `${user_name} reacted with ${emojiValue} to your question: "${question_title}"`;
                     
                     // Check if notification already exists (avoid duplicates)
                     const [existingNotification] = await mysqlcon.promise().query(
@@ -124,7 +142,7 @@ const postEmojiReaction = async (req, res) => {
                                 type: notification_type,
                                 content_id: questionId,
                                 message: message,
-                                emoji: emoji,
+                                emoji: emojiValue,
                                 content_type: 'emoji_reaction',
                                 is_broadcast: false,
                                 is_read: 0,
@@ -150,7 +168,7 @@ const postEmojiReaction = async (req, res) => {
                 success: 1,
                 message: `Emoji reaction ${result.action} successfully`,
                 emojiReactionId: emojiId,
-                emoji: emoji,
+                emoji: emojiValue,
                 action: result.action
             });
         } else {
@@ -229,17 +247,16 @@ const getQuestionEmojis = async (req, res) => {
 
 const deleteEmojiReaction = async (req, res) => {
     const { id } = req.params;
-    const { email } = req.body;
 
-    if (!id || !email) {
+    if (!id) {
         return res.status(400).json({ 
-            message: "Emoji reaction ID and email are required" 
+            message: "Emoji reaction ID is required" 
         });
     }
 
     try {
         await ensureEmojiTable();
-        let userId = await getUserIDByEmail(email);
+        let userId = await resolveUserId(req);
         if (!userId) {
             return res.status(409).json({ 
                 message: "User doesn't exist" 
@@ -261,7 +278,7 @@ const deleteEmojiReaction = async (req, res) => {
         const reaction = emojiReaction[0];
         
         // Check if user owns this reaction
-        if (reaction.user_id !== userId) {
+        if (Number(reaction.user_id) !== Number(userId)) {
             return res.status(403).json({ 
                 message: "You can only delete your own emoji reactions" 
             });
@@ -323,16 +340,16 @@ const deleteEmojiReaction = async (req, res) => {
 
 // Helper function to check user's emoji reaction
 const checkUserEmojiReaction = async (req, res) => {
-    const { questionId, email } = req.query;
+    const { questionId } = req.query;
 
-    if (!questionId || !email) {
+    if (!questionId) {
         return res.status(400).json({ 
-            message: "Question ID and email are required" 
+            message: "Question ID is required" 
         });
     }
 
     try {
-        let userId = await getUserIDByEmail(email);
+        let userId = await resolveUserId(req);
         if (!userId) {
             return res.status(409).json({ 
                 message: "User doesn't exist" 

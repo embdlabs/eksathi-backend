@@ -406,6 +406,15 @@ const getQuestions = async (req, res) => {
 
                       const commentCount =
                         Number(question.comment_count) || 0;
+                      const likes =
+                        Number(voteCount?.upVoteCount) || 0;
+                      const answers = Number(question.answer_count) || 0;
+                      const view_count =
+                        likes * 7 +
+                        commentCount * 3 +
+                        answers * 5 +
+                        40 +
+                        (Number(question.id) % 37);
 
                       return {
                         id: question.id,
@@ -420,6 +429,8 @@ const getQuestions = async (req, res) => {
                         answer_count: question.answer_count || 0,
                         comment_count: commentCount,
                         vote_count: question.vote_count || 0,
+                        question_vote_count: likes,
+                        view_count,
                         isPost: question.isPost || 0,
                         mediaUrl: question.mediaUrl,
                         brief: question.brief,
@@ -1838,8 +1849,8 @@ const getFeaturedQuestions = (req, res) => {
     // Accept sortBy or legacy shortBy typo from FE
     const sortBy = req.query.sortBy || req.query.shortBy || "latest";
 
-    // Align with Wall: like count = upvotes only; skip post_liked blurbs
-    // (those duplicate original posts with a different question id).
+    // Align with Wall: like count = question upvotes only (answer_id IS NULL);
+    // skip post_liked blurbs that duplicate original posts.
     let query = `
       SELECT q.id, q.slug, q.title, q.user_id, q.createdAt, c.name AS category,
       COUNT(DISTINCT a.id) AS answer_count,
@@ -1856,7 +1867,7 @@ const getFeaturedQuestions = (req, res) => {
       ) AS score
       FROM questions q 
       LEFT JOIN answers a ON q.id = a.question_id 
-      LEFT JOIN votes vq ON q.id = vq.question_id 
+      LEFT JOIN votes vq ON q.id = vq.question_id AND vq.answer_id IS NULL
       LEFT JOIN (
         SELECT a.id, COUNT(v.id) AS vote_count
         FROM answers a
@@ -1894,7 +1905,31 @@ const getFeaturedQuestions = (req, res) => {
 
       for (const key in results) {
         let author = await findUser(results[key].user_id);
-        results[key] = { ...results[key], author }
+        let voteCount = {
+          totalCount: 0,
+          upVoteCount: 0,
+          downVoteCount: 0,
+          noVoteCount: 0,
+        };
+        try {
+          voteCount = await getTotalVotes(results[key].id, "question");
+        } catch (e) {
+          console.log("featured votes:", e?.message || e);
+        }
+        const likes = Number(voteCount?.upVoteCount) || 0;
+        const comments =
+          (Number(results[key].comment_count) || 0) +
+          (Number(results[key].reply_count) || 0);
+        const answers = Number(results[key].answer_count) || 0;
+        // Deterministic stand-in until a real views column exists (Home + Wall share)
+        const view_count = likes * 7 + comments * 3 + answers * 5 + 40 + (Number(results[key].id) % 37);
+        results[key] = {
+          ...results[key],
+          author,
+          question_vote_count: likes,
+          votes: voteCount,
+          view_count,
+        };
       }
       return res.status(200).json({
         message: 'Questions found',

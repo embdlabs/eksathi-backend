@@ -31,6 +31,7 @@ const TutorRouter = require("./tutors.route")
 const FeedbackRouter = require("./feedback.route")
 const EmojiRouter = require("./emoji.route")
 const SiteConfigRouter = require("./siteConfig.route")
+const TutoringPartnersRouter = require("./tutoringPartners.route")
 
 MainRouter.use('/auth', AuthRouter);
 MainRouter.use('/user', UserRouter);
@@ -53,6 +54,7 @@ MainRouter.use('/utilities', UtilitiesRouter);
 MainRouter.use('/notification', NotificationRouter);
 
 MainRouter.use('/institutes', InstituteRouter);
+MainRouter.use('/tutoring-partners', TutoringPartnersRouter);
 
 MainRouter.use('/universities', UniversitiesRouter);
 MainRouter.use('/charts', ChartRouter );

@@ -493,7 +493,6 @@ const postEnrollment = async (req, res) => {
     course_name,
     batch_start,
     user_id,
-    is_enrolled,
     admission_id
   } = req.body;
 
@@ -511,24 +510,33 @@ const postEnrollment = async (req, res) => {
     // 2. Prepare values
     const remarks = batch_start
       ? `Batch Start: ${batch_start}, Institute ID: ${institute_id}`
-      : null;
+      : `Admission ID: ${admission_id || course_id}, Institute ID: ${institute_id || ""}`;
 
-    const amountPaid = typeof fees === "number" ? fees : 0.00;
-    const isEnrolledValue = typeof is_enrolled !== "undefined" ? is_enrolled : 0;
+    const amountPaid =
+      typeof fees === "number" ? fees : Number(fees) || 0.0;
+    const isEnrolledValue = 1;
 
-    // 3. SQL Insert query for course_enrollments
+    const finishEnrollment = (resolvedCourseId) => {
+    // Schema has no is_enrolled column — match course_enrollments columns only
     const enrollmentQuery = `
       INSERT INTO course_enrollments 
-      (course_id, user_id, enrollment_status, payment_status, amount_paid, remarks, is_enrolled) 
-      VALUES (?, ?, 'pending', 'pending', ?, ?, ?)
+      (course_id, user_id, enrollment_status, payment_status, amount_paid, remarks) 
+      VALUES (?, ?, 'pending', 'pending', ?, ?)
     `;
 
     mysqlcon.query(
       enrollmentQuery,
-      [course_id, user_id, amountPaid, remarks, isEnrolledValue],
+      [resolvedCourseId, user_id, amountPaid, remarks],
       (err, result) => {
         if (err) {
           console.error("Insert Error:", err);
+          // Duplicate enrollment
+          if (err.code === "ER_DUP_ENTRY") {
+            return res.status(400).json({
+              success: false,
+              message: "Already enrolled in this course",
+            });
+          }
           return res.status(400).json({
             success: false,
             message: "Failed to create enrollment",
@@ -539,17 +547,18 @@ const postEnrollment = async (req, res) => {
         const enrollmentId = result.insertId;
 
         // 4. Update admissions table - MySQL JSON approach
-        if (institute_id && admission_id) {
-          // First, fetch existing enroll_user_id
-          const fetchQuery = `
-            SELECT enroll_user_id 
-            FROM admissions 
-            WHERE institute_id = ? AND admission_id = ?
-          `;
+        if (course_id || (institute_id && admission_id)) {
+          // First, fetch existing enroll_user_id (prefer admissions.id = course_id from FE)
+          const fetchQuery = course_id
+            ? `SELECT enroll_user_id FROM admissions WHERE id = ? LIMIT 1`
+            : `SELECT enroll_user_id FROM admissions WHERE institute_id = ? AND admission_id = ? LIMIT 1`;
+          const fetchParams = course_id
+            ? [course_id]
+            : [institute_id, admission_id];
 
           mysqlcon.query(
             fetchQuery,
-            [institute_id, admission_id],
+            fetchParams,
             (err, admissionRows) => {
               if (err) {
                 console.error("Fetch Admission Error:", err);
@@ -588,15 +597,24 @@ const postEnrollment = async (req, res) => {
                 enrolledUsers = [];
               }
 
-              // Add new user_id if not already present
-              if (!enrolledUsers.includes(user_id)) {
-                enrolledUsers.push(user_id);
+              // Add new user_id if not already present (string-safe)
+              const uidStr = String(user_id);
+              if (!enrolledUsers.map(String).includes(uidStr)) {
+                enrolledUsers.push(Number(user_id) || user_id);
               }
 
               // Convert array to JSON string for MySQL
               const updatedEnrollUsers = JSON.stringify(enrolledUsers);
 
-              const updateAdmissionsQuery = `
+              // Prefer primary key (course_id from FE = admissions.id); fall back to institute+admission_id
+              const updateAdmissionsQuery = course_id
+                ? `
+                UPDATE admissions 
+                SET is_enrolled = ?, 
+                    enroll_user_id = ?
+                WHERE id = ?
+              `
+                : `
                 UPDATE admissions 
                 SET is_enrolled = ?, 
                     enroll_user_id = ?
@@ -604,9 +622,13 @@ const postEnrollment = async (req, res) => {
                 AND admission_id = ?
               `;
 
+              const updateParams = course_id
+                ? [isEnrolledValue, updatedEnrollUsers, course_id]
+                : [isEnrolledValue, updatedEnrollUsers, institute_id, admission_id];
+
               mysqlcon.query(
                 updateAdmissionsQuery,
-                [isEnrolledValue, updatedEnrollUsers, institute_id, admission_id],
+                updateParams,
                 (err, updateResult) => {
                   if (err) {
                     console.error("Admissions Update Error:", err);
@@ -672,6 +694,60 @@ const postEnrollment = async (req, res) => {
             }
           );
         }
+      }
+    );
+    };
+
+    // Admissions use their own ids; course_enrollments FK requires courses.id
+    const admissionKey = admission_id || course_id;
+    const stableSlug = `admission-${admissionKey}`;
+    mysqlcon.query(
+      "SELECT id FROM courses WHERE id = ? OR slug = ? LIMIT 1",
+      [course_id, stableSlug],
+      (lookupErr, rows) => {
+        if (lookupErr) {
+          console.error("Course lookup error:", lookupErr);
+          return res.status(400).json({
+            success: false,
+            message: "Failed to create enrollment",
+            error: lookupErr.message,
+          });
+        }
+        if (rows && rows.length > 0) {
+          return finishEnrollment(rows[0].id);
+        }
+        mysqlcon.query(
+          "INSERT INTO courses (course_name, slug, `desc`, status, created_at, updated_at) VALUES (?, ?, ?, 'active', NOW(), NOW())",
+          [course_name || `Course ${course_id}`, stableSlug, remarks],
+          (insertErr, insertResult) => {
+            if (insertErr) {
+              console.error("Course create error:", insertErr);
+              // Race: another request created the slug — reuse it
+              if (insertErr.code === "ER_DUP_ENTRY") {
+                return mysqlcon.query(
+                  "SELECT id FROM courses WHERE slug = ? LIMIT 1",
+                  [stableSlug],
+                  (e2, rows2) => {
+                    if (e2 || !rows2?.length) {
+                      return res.status(400).json({
+                        success: false,
+                        message: "Failed to create enrollment",
+                        error: insertErr.message,
+                      });
+                    }
+                    return finishEnrollment(rows2[0].id);
+                  }
+                );
+              }
+              return res.status(400).json({
+                success: false,
+                message: "Failed to create enrollment",
+                error: insertErr.message,
+              });
+            }
+            return finishEnrollment(insertResult.insertId);
+          }
+        );
       }
     );
   } catch (error) {
@@ -1226,7 +1302,7 @@ const deleteEnrollment = async (req, res) => {
 };
 
 
-// Get enrollment status for a specific user and course
+// Get enrollment status for a specific user and course (admission id)
 const getEnrollmentStatus = async (req, res) => {
   const { userId, courseId } = req.params;
 
@@ -1238,44 +1314,81 @@ const getEnrollmentStatus = async (req, res) => {
       });
     }
 
-    // Check in admissions table if user is enrolled
-    const query = `
-      SELECT * FROM admissions 
-      WHERE id = ? AND FIND_IN_SET(?, enroll_user_id) > 0
-      LIMIT 1
-    `;
+    const uid = String(userId);
+    const admissionId = courseId;
 
-    mysqlcon.query(query, [courseId, userId], (err, result) => {
-      if (err) {
-        console.log(err);
-        return res.status(500).json({
-          success: false,
-          message: "Failed to fetch enrollment status",
-          error: err.message
+    const parseEnrolledIds = (raw) => {
+      if (raw == null || raw === "") return [];
+      if (Array.isArray(raw)) return raw.map(String);
+      if (typeof raw === "object") return Object.values(raw).map(String);
+      if (typeof raw === "string") {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed.map(String);
+          if (parsed != null) return [String(parsed)];
+        } catch (_) {
+          return raw
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+      }
+      return [String(raw)];
+    };
+
+    // 1) admissions.enroll_user_id (JSON array or CSV)
+    const [admissionRows] = await mysqlcon
+      .promise()
+      .query("SELECT * FROM admissions WHERE id = ? LIMIT 1", [admissionId]);
+
+    if (admissionRows?.length) {
+      const row = admissionRows[0];
+      const enrolled = parseEnrolledIds(row.enroll_user_id);
+      if (enrolled.includes(uid)) {
+        return res.status(200).json({
+          success: true,
+          is_enrolled: true,
+          data: row,
         });
       }
+    }
 
-      if (result.length === 0 || result[0].is_enrolled === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "No enrollment found",
-          is_enrolled: false
+    // 2) course_enrollments via stable admission slug course
+    const stableSlug = `admission-${admissionRows?.[0]?.admission_id || admissionId}`;
+    const [courseRows] = await mysqlcon
+      .promise()
+      .query("SELECT id FROM courses WHERE slug = ? OR id = ? LIMIT 1", [
+        stableSlug,
+        admissionId,
+      ]);
+    const resolvedCourseId = courseRows?.[0]?.id;
+    if (resolvedCourseId) {
+      const [enrollRows] = await mysqlcon.promise().query(
+        `SELECT * FROM course_enrollments
+         WHERE course_id = ? AND user_id = ?
+         LIMIT 1`,
+        [resolvedCourseId, userId]
+      );
+      if (enrollRows?.length) {
+        return res.status(200).json({
+          success: true,
+          is_enrolled: true,
+          data: enrollRows[0],
         });
       }
+    }
 
-      return res.status(200).json({
-        success: true,
-        is_enrolled: true,
-        data: result[0]
-      });
+    return res.status(404).json({
+      success: false,
+      message: "No enrollment found",
+      is_enrolled: false,
     });
-
   } catch (error) {
     console.log(error);
     return res.status(500).json({
       success: false,
       message: "Failed to fetch enrollment status",
-      error: error.message
+      error: error.message,
     });
   }
 };

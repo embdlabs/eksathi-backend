@@ -53,39 +53,39 @@ const NotificationService = {
         let query = '';
         let values = [];
     
-        // Construct query based on sender and receiver roles
-        if (sender_role === 'student' || sender_role === 'teacher' || sender_role === 'professional') {
-          if (receiver_role === 'student' || receiver_role === 'teacher' || receiver_role === 'professional') {
-            query = `
+        const sRole = String(sender_role || "").toLowerCase();
+        const rRole = String(receiver_role || "").toLowerCase();
+        const senderIsInstitute = sRole === "institute";
+        const receiverIsInstitute = rRole === "institute";
+
+        if (!senderIsInstitute && !receiverIsInstitute) {
+          query = `
               INSERT INTO notifications 
               (sender_user_id, receiver_user_id, notification_type, content_id, message)
               VALUES (?, ?, ?, ?, ?)
             `;
-            values = [senderId, receiverId, notificationType, contentId, message];
-          } else if (receiver_role === 'institute') {
-            query = `
+          values = [senderId, receiverId, notificationType, contentId, message];
+        } else if (!senderIsInstitute && receiverIsInstitute) {
+          query = `
               INSERT INTO notifications 
               (sender_user_id, receiver_institute_id, notification_type, content_id, message)
               VALUES (?, ?, ?, ?, ?)
             `;
-            values = [senderId, receiverId, notificationType, contentId, message];
-          }
-        } else if (sender_role === 'institute') {
-          if (receiver_role === 'student' || receiver_role === 'teacher' || receiver_role === 'professional') {
-            query = `
+          values = [senderId, receiverId, notificationType, contentId, message];
+        } else if (senderIsInstitute && !receiverIsInstitute) {
+          query = `
               INSERT INTO notifications 
               (sender_institute_id, receiver_user_id, notification_type, content_id, message)
               VALUES (?, ?, ?, ?, ?)
             `;
-            values = [senderId, receiverId, notificationType, contentId, message];
-          } else if (receiver_role === 'institute') {
-            query = `
+          values = [senderId, receiverId, notificationType, contentId, message];
+        } else {
+          query = `
               INSERT INTO notifications 
               (sender_institute_id, receiver_institute_id, notification_type, content_id, message)
               VALUES (?, ?, ?, ?, ?)
             `;
-            values = [senderId, receiverId, notificationType, contentId, message];
-          }
+          values = [senderId, receiverId, notificationType, contentId, message];
         }
     
         // Debug: log the query and values

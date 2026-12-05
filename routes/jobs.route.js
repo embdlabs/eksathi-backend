@@ -33,16 +33,20 @@ const {
   SearchJob,
   SearchTutorJob,
 } = require("../controllers/jobs.controller");
-const { routeVerifierJwt, authorizeRole } = require("../service/auth.service");
+const {
+  routeVerifierJwt,
+  optionalRouteVerifierJwt,
+  authorizeRole,
+} = require("../service/auth.service");
 
 const JobsRouter = require("express").Router();
 
 JobsRouter.get("/getjobs", routeVerifierJwt, getJobs);
 JobsRouter.get("/getJobsById/:id", routeVerifierJwt, getJob);
 
-JobsRouter.get("/post", getJobs);
+JobsRouter.get("/post", optionalRouteVerifierJwt, getJobs);
 JobsRouter.get("/totalJobs", getTotalJobs);
-JobsRouter.get("/allJobs", getallJobs);
+JobsRouter.get("/allJobs", optionalRouteVerifierJwt, getallJobs);
 
 // JobsRouter.get('/active', getActiveJobs);
 JobsRouter.get(
@@ -51,7 +55,7 @@ JobsRouter.get(
   authorizeRole(["admin", "superadmin"]),
   getInactiveJobs
 );
-JobsRouter.get("/details/:slug", getJobBySlug);
+JobsRouter.get("/details/:slug", optionalRouteVerifierJwt, getJobBySlug);
 JobsRouter.get("/post/:id", routeVerifierJwt, getJob);
 JobsRouter.post(
   "/post",
@@ -159,7 +163,7 @@ JobsRouter.put(
   authorizeRole(["institute", "admin", "superadmin"]),
   updateJobStatus
 );
-JobsRouter.get("/search", SearchJob);
-JobsRouter.get("/tutor-search", SearchTutorJob);
+JobsRouter.get("/search", optionalRouteVerifierJwt, SearchJob);
+JobsRouter.get("/tutor-search", optionalRouteVerifierJwt, SearchTutorJob);
 
 module.exports = JobsRouter;

@@ -71,7 +71,10 @@ const findUser = (id) => {
     try {
         return new Promise((resolve, reject) => {
             // First query to get user details
-            const userSql = `SELECT id, username, first_name, last_name, CONCAT(first_name, ' ', last_name) AS name, email, role, avatar_url as profile_pic, bio FROM users WHERE id=${id};`;
+            const userSql = `SELECT id, username, first_name, last_name,
+                CONCAT(first_name, ' ', last_name) AS name, email, role,
+                avatar_url, avatar_url AS profile_pic, bio
+              FROM users WHERE id=${id};`;
             
             mysqlcon.query(userSql, (userError, userResults) => {
                 if (userError) {

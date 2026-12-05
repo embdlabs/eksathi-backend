@@ -271,6 +271,159 @@ const announceProfileUpdate = async (userId) => {
   });
 };
 
+const parseLocationLabel = (raw) => {
+  if (raw == null || raw === "") return "";
+  if (typeof raw === "object") {
+    const city = String(raw.city || raw.City || "").trim();
+    const state = String(raw.state || raw.State || "").trim();
+    const country = String(raw.country || raw.Country || "").trim();
+    const joined = [city, state].filter(Boolean).join(", ");
+    if (joined) return joined;
+    if (country) return country;
+    return "";
+  }
+  const text = String(raw).trim();
+  if (!text || text === "null" || text === "{}") return "";
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object") return parseLocationLabel(parsed);
+  } catch {
+    /* plain string location */
+  }
+  return text.slice(0, 80);
+};
+
+const parseSubjectList = (subjects) => {
+  let list = subjects;
+  if (list == null || list === "") return [];
+  if (typeof list === "string") {
+    try {
+      const parsed = JSON.parse(list);
+      list = Array.isArray(parsed) ? parsed : [list];
+    } catch {
+      list = String(list)
+        .split(/[,|]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((s) => String(s).trim())
+    .filter(Boolean)
+    .slice(0, 8);
+};
+
+/**
+ * Student → dual teaching: wall post for discovery.
+ * Copy: Now "Name" is available for teaching needs in "Area" mode "Online/…" for subjects "…", view profile
+ * Area/mode/subjects prefer DB profile so we don't fall back to "your area".
+ */
+const announceTeachingAvailable = async (
+  userId,
+  { subjects = [], mode = "", area = "" } = {}
+) => {
+  const lite = await userLite(userId);
+  const name = lite.name;
+
+  let areaLabel = String(area || "").trim();
+  let modeLabel = String(mode || "").trim();
+  let subjectList = parseSubjectList(subjects);
+
+  try {
+    const [rows] = await mysqlcon.promise().query(
+      `SELECT u.location, u.nearestLocation, u.teaching_method, u.subject, u.is_online,
+              up.location AS profile_location, up.selectedSubjects
+       FROM users u
+       LEFT JOIN user_profiles up ON up.user_id = u.id
+       WHERE u.id = ?
+       LIMIT 1`,
+      [userId]
+    );
+    const row = rows?.[0];
+    if (row) {
+      if (!areaLabel) {
+        areaLabel =
+          parseLocationLabel(row.nearestLocation) ||
+          parseLocationLabel(row.location) ||
+          parseLocationLabel(row.profile_location);
+      }
+      if (!modeLabel) {
+        modeLabel = String(row.teaching_method || "").trim();
+        if (!modeLabel) {
+          modeLabel =
+            row.is_online === true ||
+            row.is_online === 1 ||
+            row.is_online === "1" ||
+            row.is_online === "true"
+              ? "Online"
+              : "Offline";
+        }
+      }
+      if (!subjectList.length) {
+        subjectList = parseSubjectList(row.subject || row.selectedSubjects);
+      }
+    }
+  } catch (e) {
+    console.warn("announceTeachingAvailable profile load:", e?.message || e);
+  }
+
+  areaLabel = areaLabel || "location not set";
+  modeLabel = modeLabel
+    ? modeLabel.charAt(0).toUpperCase() + modeLabel.slice(1)
+    : "Online/Offline";
+  const subjectsLabel = subjectList.join(", ");
+  const subjectPart = subjectsLabel ? `"${subjectsLabel}"` : '""';
+
+  // Single clean sentence — do not repeat mode/subjects after "view profile"
+  const title = `${name} is available for teaching`;
+  const brief = `Now "${name}" is available for teaching needs in "${areaLabel}" mode "${modeLabel}" for subjects ${subjectPart}, view profile`;
+  const tags = {
+    ...personTags(lite, "teaching"),
+    subjects: subjectsLabel,
+    mode: modeLabel,
+    area: areaLabel,
+  };
+
+  // Refresh the latest teaching post in place (fixes "your area" / bad copy)
+  try {
+    const [existing] = await mysqlcon.promise().query(
+      `SELECT id FROM questions
+       WHERE user_id = ? AND notification = 'teaching_available'
+       ORDER BY createdAt DESC
+       LIMIT 1`,
+      [userId]
+    );
+    if (existing?.[0]?.id) {
+      await mysqlcon.promise().query(
+        `UPDATE questions
+         SET title = ?, brief = ?, body = ?, tags = ?, updatedAt = NOW()
+         WHERE id = ?`,
+        [
+          title.slice(0, 250),
+          brief.slice(0, 500),
+          brief,
+          JSON.stringify({ ...tags, wall: true, type: "teaching_available" }),
+          existing[0].id,
+        ]
+      );
+      return existing[0].id;
+    }
+  } catch (e) {
+    console.warn("announceTeachingAvailable refresh:", e?.message || e);
+  }
+
+  return postWallActivity({
+    userId,
+    notification: "teaching_available",
+    title,
+    brief,
+    body: brief,
+    tags,
+    throttleHours: 12,
+  });
+};
+
 const announceAnswer = async (userId, { questionTitle, questionSlug, questionId } = {}) => {
   const lite = await userLite(userId);
   const name = lite.name;
@@ -429,6 +582,7 @@ module.exports = {
   congratulateResearch,
   congratulateAward,
   announceProfileUpdate,
+  announceTeachingAvailable,
   announceAnswer,
   announceConnection,
   announceBirthday,

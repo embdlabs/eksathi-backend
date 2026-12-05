@@ -26,6 +26,7 @@ const {
   getSubjects,
   filterBySubject,
   getTeachingClasses,
+  suggestTaxonomyOption,
   users,
   SendTutorConect,
   getRecentUsersWithLocation,
@@ -75,6 +76,11 @@ UserRouter.get("/filter",filterByCityStateAndCountry) // after
 UserRouter.get("/city",getCities)
 UserRouter.get("/subject",getSubjects)
 UserRouter.get("/class",getTeachingClasses)
+UserRouter.post(
+  "/taxonomy-suggestion",
+  optionalRouteVerifierJwt,
+  suggestTaxonomyOption
+)
 
 UserRouter.get("/filter-subject/",filterBySubject)
 

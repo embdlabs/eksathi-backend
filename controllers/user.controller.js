@@ -127,8 +127,18 @@ const updateUser = async (req, res) => {
   const email = req.params.email;
   const userData = req.body;
 
-  // Modified: Get image URL from local file instead of AWS S3
-  let imageLink = req?.file?.url || req.body.avatar_url; // Use file.url from local storage
+  // Local upload (ImageReduce) sets file.url; fall back to body preset avatars
+  let imageLink =
+    req?.file?.url ||
+    req.body?.profile_pic_url ||
+    req.body?.avatar_url ||
+    null;
+  if (imageLink && typeof imageLink === "string") {
+    imageLink = imageLink.trim();
+    if (!imageLink || imageLink === "null" || imageLink === "undefined") {
+      imageLink = null;
+    }
+  }
   const columnsToUpdate = [];
 
   // Check if user email is available to update
@@ -231,20 +241,56 @@ const updateUser = async (req, res) => {
         if (results.affectedRows === 1) {
           if (oldResults[0]?.id) {
             invalidateUserCache(oldResults[0].id);
+            // Keep Experts / lists from serving a stale avatar
+            try {
+              deleteFromCache("lists", "users_list");
+            } catch (_) {
+              /* ignore */
+            }
           }
-          // If a new image was uploaded, delete the old one
+          // Mirror avatar onto user_profiles.profile_pic for Wall/legacy readers
+          if (imageLink && oldResults[0]?.id) {
+            const uid = oldResults[0].id;
+            mysqlcon.query(
+              `UPDATE user_profiles SET profile_pic = ? WHERE user_id = ?`,
+              [imageLink, uid],
+              (updErr, updRes) => {
+                if (updErr) {
+                  console.warn("profile_pic mirror:", updErr.message || updErr);
+                  return;
+                }
+                if (!updRes?.affectedRows) {
+                  mysqlcon.query(
+                    `INSERT INTO user_profiles (user_id, profile_pic) VALUES (?, ?)
+                     ON DUPLICATE KEY UPDATE profile_pic = VALUES(profile_pic)`,
+                    [uid, imageLink],
+                    () => {}
+                  );
+                }
+              }
+            );
+          }
+          // If a new image was uploaded, delete the old one (path relative to project root)
           if (imageLink && oldResults.length > 0 && oldResults[0].avatar_url) {
             const fs = require("fs");
             const path = require("path");
-            const oldImagePath = path.join(__dirname, oldResults[0].avatar_url);
-
-            // Delete old file if it exists (and it's not the same as new one)
+            const oldRel = String(oldResults[0].avatar_url || "").replace(
+              /^\/+/,
+              ""
+            );
             if (
-              fs.existsSync(oldImagePath) &&
+              oldRel.startsWith("uploads/") &&
               oldResults[0].avatar_url !== imageLink
             ) {
-              fs.unlinkSync(oldImagePath);
-              console.log("Old avatar deleted:", oldImagePath);
+              const oldImagePath = path.join(process.cwd(), oldRel);
+              if (fs.existsSync(oldImagePath)) {
+                try {
+                  fs.unlinkSync(oldImagePath);
+                  console.log("Old avatar deleted:", oldImagePath);
+                } catch (delErr) {
+                  console.warn("Old avatar delete failed:", delErr?.message);
+                }
+              }
             }
           }
 
@@ -490,6 +536,19 @@ const updateUserProfile = async (req, res) => {
     await ensureFeeColumns();
     await ensureParentColumns();
 
+    let wasOfferingTeaching = false;
+    try {
+      const [prevOffer] = await mysqlpromise.query(
+        `SELECT offers_teaching FROM user_profiles WHERE user_id = ? LIMIT 1`,
+        [id]
+      );
+      const prev = prevOffer?.[0]?.offers_teaching;
+      wasOfferingTeaching =
+        prev === 1 || prev === true || prev === "1" || Number(prev) === 1;
+    } catch (_) {
+      wasOfferingTeaching = false;
+    }
+
     // -------- Update user_profiles (await so ENUM errors are not silent 200s) --------
     if (Object.keys(profileUpdates).length > 0) {
       try {
@@ -601,11 +660,56 @@ const updateUserProfile = async (req, res) => {
 
     invalidateUserCache(id);
 
-    // LinkedIn-style Wall blurb (throttled to once/day) — no confidential fields
-    try {
-      const { announceProfileUpdate } = require("../service/wallActivity.service");
-      announceProfileUpdate(id).catch(() => {});
-    } catch (_) { /* ignore */ }
+    // Dual teaching just enabled → dedicated Wall post (loads location from DB)
+    if (profileUpdates.offers_teaching === 1 && !wasOfferingTeaching) {
+      try {
+        const {
+          announceTeachingAvailable,
+        } = require("../service/wallActivity.service");
+        const subjects =
+          userData.subject ||
+          userUpdates.subject ||
+          profileUpdates.selectedSubjects ||
+          [];
+        const mode =
+          userData.teaching_method ||
+          userUpdates.teaching_method ||
+          (userData.is_online === true || userData.is_online === "true"
+            ? "Online"
+            : "Offline");
+        // Prefer payload location if present; announceTeachingAvailable fills from DB
+        let area =
+          userData.nearestLocation ||
+          userUpdates.nearestLocation ||
+          "";
+        if (!area && userData.location) {
+          try {
+            const loc =
+              typeof userData.location === "string"
+                ? JSON.parse(userData.location)
+                : userData.location;
+            area =
+              [loc?.city, loc?.state].filter(Boolean).join(", ") ||
+              "";
+          } catch {
+            area = "";
+          }
+        }
+        announceTeachingAvailable(id, { subjects, mode, area }).catch(() => {});
+      } catch (_) {
+        /* ignore */
+      }
+    } else {
+      // LinkedIn-style Wall blurb (throttled to once/day) — no confidential fields
+      try {
+        const {
+          announceProfileUpdate,
+        } = require("../service/wallActivity.service");
+        announceProfileUpdate(id).catch(() => {});
+      } catch (_) {
+        /* ignore */
+      }
+    }
 
     return res
       .status(200)
@@ -1046,6 +1150,13 @@ const getUser = async (req, res) => {
       professionOut = "student";
     }
 
+    const offersTeachingOut = Boolean(
+      userData.offers_teaching === 1 ||
+        userData.offers_teaching === true ||
+        userData.offers_teaching === "1" ||
+        Number(userData.offers_teaching) === 1
+    );
+
     const user = {
       id: userData.id,
       username: userData.username,
@@ -1055,6 +1166,8 @@ const getUser = async (req, res) => {
       first_name: userData.first_name,
       last_name: userData.last_name,
       avatar_url: userData.avatar_url,
+      // Keep profile_pic in sync with avatar_url (Wall / legacy readers)
+      profile_pic: userData.profile_pic || userData.avatar_url || null,
       role: userData.role,
       show_contact_details: userData.show_contact_details,
       location: userData.location,
@@ -1066,8 +1179,10 @@ const getUser = async (req, res) => {
       subject: parseJsonField(userData.subject),
       teaching_method: userData.teaching_method,
       nearestLocation: userData.nearestLocation,
+      // Top-level for FE Careers / Jobs gates (dual students)
+      offers_teaching: offersTeachingOut,
       profile: {
-        profile_pic: userData.profile_pic,
+        profile_pic: userData.profile_pic || userData.avatar_url || null,
         display_name: userData.display_name,
         first_name: userData.first_name,
         middle_name: userData.middle_name,
@@ -1087,11 +1202,7 @@ const getUser = async (req, res) => {
         classLevel: userData.classLevel,
         selectedSubjects: parseJsonField(userData.selectedSubjects),
         teachingClasses: parseJsonField(userData.teachingClasses),
-        offers_teaching: Boolean(
-          userData.offers_teaching === 1 ||
-            userData.offers_teaching === true ||
-            userData.offers_teaching === "1"
-        ),
+        offers_teaching: offersTeachingOut,
         fee_amount:
           userData.fee_amount != null ? Number(userData.fee_amount) : null,
         fee_unit: userData.fee_unit || null,
@@ -4203,6 +4314,72 @@ const getTeachingClasses = async (req, res) => {
   }
 };
 
+/**
+ * User typed a subject/class not in the canonical list.
+ * Store for superadmin review + notify admins (does not auto-add to live lists).
+ */
+const suggestTaxonomyOption = async (req, res) => {
+  try {
+    const { ensureTaxonomySuggestions } = require("../utils/ensureTaxonomySuggestions");
+    await ensureTaxonomySuggestions();
+
+    const kind = String(req.body?.kind || "").toLowerCase();
+    const value = String(req.body?.value || "").trim().slice(0, 120);
+    if (!["subject", "class"].includes(kind) || value.length < 2) {
+      return res.status(400).json({
+        success: false,
+        message: "Provide kind (subject|class) and a value (min 2 chars).",
+      });
+    }
+
+    const requestedBy = req.user?.id || null;
+    const [ins] = await mysqlcon.promise().query(
+      `INSERT INTO taxonomy_suggestions (kind, value, requested_by, status)
+       VALUES (?, ?, ?, 'pending')
+       ON DUPLICATE KEY UPDATE
+         status = IF(status = 'rejected', 'pending', status),
+         requested_by = COALESCE(VALUES(requested_by), requested_by)`,
+      [kind, value, requestedBy]
+    );
+
+    const isNew = Number(ins?.affectedRows || 0) === 1;
+    if (isNew) {
+      try {
+        const { insertNotification } = require("../service/connectionNotify.service");
+        const [admins] = await mysqlcon.promise().query(
+          `SELECT id FROM users
+           WHERE LOWER(role) IN ('superadmin', 'admin')
+           LIMIT 20`
+        );
+        const msg = `New ${kind} addition request: "${value}" — review in records.`;
+        for (const admin of admins || []) {
+          await insertNotification({
+            senderId: requestedBy || admin.id,
+            receiverId: admin.id,
+            type: 4,
+            contentId: null,
+            message: msg,
+          });
+        }
+      } catch (notifyErr) {
+        console.warn("taxonomy notify:", notifyErr?.message || notifyErr);
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: isNew
+        ? "Thanks — admins were notified to verify this addition."
+        : "Already requested — pending admin review.",
+      kind,
+      value,
+    });
+  } catch (error) {
+    console.error("suggestTaxonomyOption:", error);
+    return res.status(500).json({ success: false, message: "Server Error" });
+  }
+};
+
 // const getSubjects = (req, res) => {
 //   try {
 //     const sql = `
@@ -5036,6 +5213,7 @@ module.exports = {
   sendWelcomeMailController,
   SendTutorConect,
   getTeachingClasses,
+  suggestTaxonomyOption,
   filterBySubject,
   getSubjects,
   getCities,

@@ -17,7 +17,11 @@ router.post("/", optionalRouteVerifierJwt, tutorController.registerTutor);
 router.put("/:id", routeVerifierJwt, tutorController.updateTutor);
 router.delete("/:id", routeVerifierJwt, tutorController.deleteTutor);
 router.post("/verify", tutorController.verifyTutorOTP);
-router.get("/get/:id", tutorController.getTutorById);
+router.get(
+  "/get/:id",
+  optionalRouteVerifierJwt,
+  tutorController.getTutorById
+);
 
 router.post(
   "/send-tutor-mail/:tutorId",

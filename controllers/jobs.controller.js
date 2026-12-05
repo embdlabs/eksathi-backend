@@ -10,6 +10,7 @@ const initJobApplications = require("../models/job_applications");
 const job_applications = initJobApplications(sequelize);
 const { Op } = require("sequelize");
 const { cachedQuery } = require("../utils/db-cache-wrapper");
+const { assertCanBrowseJobs } = require("../utils/jobAccess");
 
 const isStaffRole = (role) => ["admin", "superadmin"].includes(role);
 
@@ -26,44 +27,79 @@ const isJobRowExpired = (job) => {
   return end.getTime() < Date.now();
 };
 
-/** Institute may only manage own jobs; admin/superadmin may manage any. */
+/** Institute / tutoring partner may only manage own jobs; admin/superadmin may manage any. */
 const assertCanManageJob = async (req, jobId) => {
   const role = req.user?.role;
   if (isStaffRole(role)) return { ok: true };
-  if (role !== "institute") {
+  if (role !== "institute" && role !== "tutoring_partner") {
     return {
       ok: false,
       status: 403,
-      message: "Only institute or admin can manage jobs",
+      message: "Only institute, tutoring partner, or admin can manage jobs",
     };
   }
   const [rows] = await mysqlcon.promise().query(
-    "SELECT id, institute_id, status, expiry_date FROM job_descriptions WHERE id = ? LIMIT 1",
+    `SELECT id, institute_id, tutoring_partner_id, poster_type, status, expiry_date
+     FROM job_descriptions WHERE id = ? LIMIT 1`,
     [jobId]
   );
   if (!rows.length) {
     return { ok: false, status: 404, message: "Job not found" };
   }
-  if (String(rows[0].institute_id) !== String(req.user.id)) {
-    return {
-      ok: false,
-      status: 403,
-      message: "You can only manage your own institute jobs",
-    };
+  const job = rows[0];
+  if (role === "institute") {
+    if (String(job.institute_id) !== String(req.user.id)) {
+      return {
+        ok: false,
+        status: 403,
+        message: "You can only manage your own institute jobs",
+      };
+    }
+  } else if (role === "tutoring_partner") {
+    const isOwner =
+      String(job.tutoring_partner_id) === String(req.user.id) &&
+      (job.poster_type === "tutoring_partner" ||
+        job.poster_type == null ||
+        job.poster_type === "");
+    if (!isOwner) {
+      return {
+        ok: false,
+        status: 403,
+        message: "You can only manage your own tutoring partner jobs",
+      };
+    }
   }
-  return { ok: true, job: rows[0] };
+  return { ok: true, job };
 };
 
 // GET all job descriptions by institute ID
 const getJobs = async (req, res) => {
   const instituteId = req.query.instituteId;
   try {
-    let query = `SELECT jd.*, i.name as institute_name , i.logo as institute_logo FROM job_descriptions  jd
-      LEFT JOIN institutes  i ON jd.institute_id = i.id`;
+    // Institute dashboard (own jobs) may list; public/member browse blocks pure students
+    const isOwnInstituteDash =
+      req.user?.role === "institute" &&
+      instituteId != null &&
+      String(instituteId) === String(req.user.id);
+    if (!isOwnInstituteDash && !(await assertCanBrowseJobs(req, res))) return;
+
+    let query = `SELECT jd.*,
+        i.name as institute_name, i.logo as institute_logo,
+        tp.display_name as tutoring_partner_name, tp.name as tutoring_partner_name_fallback,
+        tp.logo as tutoring_partner_logo
+      FROM job_descriptions jd
+      LEFT JOIN institutes i ON jd.institute_id = i.id
+      LEFT JOIN tutoring_partners tp ON jd.tutoring_partner_id = tp.id`;
     const params = [];
     if (instituteId != null && instituteId !== "") {
       query += ` WHERE jd.institute_id = ?`;
       params.push(instituteId);
+    } else {
+      // Public/member browse: active institute jobs + live partner jobs only
+      query += ` WHERE (
+        (jd.poster_type = 'tutoring_partner' AND jd.status = 'active' AND tp.status = 'Active' AND tp.can_post_jobs = 1)
+        OR (IFNULL(jd.poster_type,'institute') <> 'tutoring_partner' AND jd.status = 'active')
+      )`;
     }
 
     mysqlcon.query(query, params, async (err, results) => {
@@ -96,10 +132,28 @@ const getJobs = async (req, res) => {
         }, {});
       }
 
-      const jobsWithApplications = list.map((job) => ({
-        ...job,
-        totalApplications: countMap[job.id] || 0,
-      }));
+      const jobsWithApplications = list.map((job) => {
+        const posterType =
+          job.poster_type === "tutoring_partner"
+            ? "tutoring_partner"
+            : "institute";
+        return {
+          ...job,
+          totalApplications: countMap[job.id] || 0,
+          poster_type: posterType,
+          poster_label:
+            posterType === "tutoring_partner"
+              ? "Tutoring Partner job"
+              : "Institute job",
+          employer_name:
+            posterType === "tutoring_partner"
+              ? job.tutoring_partner_name ||
+                job.tutoring_partner_name_fallback ||
+                job.name
+              : job.institute_name || job.name,
+          teaching_delivery_mode: job.teaching_delivery_mode || null,
+        };
+      });
 
       return res
         .status(200)
@@ -185,6 +239,7 @@ const getTotalJobs = async (req, res) => {
 
 const getallJobs = async (req, res) => {
   try {
+    if (!(await assertCanBrowseJobs(req, res))) return;
     let cacheKey = "job_list";
 
     let result = await cachedQuery({
@@ -240,10 +295,10 @@ const getInactiveJobs = (req, res) => {
 };
 
 // GET a job description by job id
-const getJob = (req, res) => {
-  console.log(req.params);
+const getJob = async (req, res) => {
   const jobId = req.params.id;
   try {
+    if (!(await assertCanBrowseJobs(req, res))) return;
     mysqlcon.query(
       "SELECT * FROM job_descriptions WHERE id = ?",
       [jobId],
@@ -282,6 +337,7 @@ const getJobBySlug = async (req, res) => {
   const slug = req.params.slug;
 
   try {
+    if (!(await assertCanBrowseJobs(req, res))) return;
     // Use a promise-based approach for the MySQL query
     let jobDescriptions = await new Promise((resolve, reject) => {
       mysqlcon.query(
@@ -1793,6 +1849,7 @@ const updateJobStatus = async (req, res) => {
 
 const SearchJob = async (req, res) => {
   try {
+    if (!(await assertCanBrowseJobs(req, res))) return;
     // Get search parameters from query string
     const {
       subject, // Subject to search (searches in JSON array)

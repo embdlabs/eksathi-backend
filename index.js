@@ -53,6 +53,9 @@ const {
 } = require("./utils/ensureTutorConnect");
 const { ensureFeeColumns } = require("./utils/ensureFeeColumns");
 const { ensureParentColumns } = require("./utils/ensureParentColumns");
+const {
+  ensureTutoringPartnerTables,
+} = require("./utils/ensureTutoringPartners");
 ensureOffersTeachingColumn();
 ensureUsersColumns().catch((err) =>
   console.error("ensureUsersColumns boot:", err?.message || err)
@@ -72,6 +75,9 @@ ensureFeeColumns().catch((err) =>
 );
 ensureParentColumns().catch((err) =>
   console.error("ensureParentColumns boot:", err?.message || err)
+);
+ensureTutoringPartnerTables().catch((err) =>
+  console.error("ensureTutoringPartnerTables boot:", err?.message || err)
 );
 
 const endpoint =

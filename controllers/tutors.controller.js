@@ -21,10 +21,23 @@ const {
 } = require("../utils/ensureTutorConnect");
 const {
   insertNotification,
+  notifyConnectionRequest,
+  notifyConnectionAccepted,
 } = require("../service/connectionNotify.service");
+const { getConnectionStatus } = require("../service/utilities.service");
 
-const TUTOR_LIST_CACHE_KEY = "tutor_list_valid_7d";
+const TUTOR_LIST_CACHE_KEY = "tutor_list_valid_7d_v2";
 const TUTOR_NEED_TTL_DAYS = 7;
+
+const isPlatformConnected = async (a, b) => {
+  if (!a || !b) return false;
+  try {
+    const st = await getConnectionStatus(a, b);
+    return st === "accepted";
+  } catch {
+    return false;
+  }
+};
 
 const invalidateTutorListCache = () => {
   try {
@@ -55,10 +68,15 @@ const getTutors = async (req, res) => {
     const result = await cachedQuery({
       cacheName: "lists",
       cacheKey: TUTOR_LIST_CACHE_KEY,
-      sql: `SELECT * FROM tutors
-            WHERE isValid = 1
-              AND createdAt >= DATE_SUB(NOW(), INTERVAL ? DAY)
-            ORDER BY createdAt DESC`,
+      sql: `SELECT t.*,
+              u.username AS posted_by_username,
+              u.first_name AS posted_by_first_name,
+              u.last_name AS posted_by_last_name
+            FROM tutors t
+            LEFT JOIN users u ON u.id = t.posted_by_user_id
+            WHERE t.isValid = 1
+              AND t.createdAt >= DATE_SUB(NOW(), INTERVAL ? DAY)
+            ORDER BY t.createdAt DESC`,
       params: [TUTOR_NEED_TTL_DAYS],
       ttl: 120,
     });
@@ -85,24 +103,45 @@ const getTutors = async (req, res) => {
     }
     const viewerId = req.user?.id ? Number(req.user.id) : null;
 
-    const rows = (result.data || []).map((t) => {
-      // Per-viewer UI status: only the requester sees "Request Sent"
-      let connectionStatus = t.connectionStatus || "process";
-      if (connectionStatus === "pending") {
-        const requesterId = t.requester_id != null ? Number(t.requester_id) : null;
-        if (!viewerId || requesterId !== viewerId) {
-          connectionStatus = "process";
+    const rawRows = result.data || [];
+    const rows = await Promise.all(
+      rawRows.map(async (t) => {
+        // Per-viewer UI status: only the requester sees "Request Sent"
+        let connectionStatus = t.connectionStatus || "process";
+        if (connectionStatus === "pending") {
+          const requesterId =
+            t.requester_id != null ? Number(t.requester_id) : null;
+          if (!viewerId || requesterId !== viewerId) {
+            connectionStatus = "process";
+          }
         }
-      }
-      return {
-        ...t,
-        email: null,
-        phone: null,
-        requester_id: undefined,
-        contactLocked: !canRevealContact,
-        connectionStatus,
-      };
-    });
+
+        // Already connected on platform (Experts network) → treat as connected
+        let alreadyPlatformConnected = false;
+        if (
+          viewerId &&
+          t.posted_by_user_id &&
+          (await isPlatformConnected(viewerId, t.posted_by_user_id))
+        ) {
+          alreadyPlatformConnected = true;
+          connectionStatus = "completed";
+        }
+
+        return {
+          ...t,
+          email: null,
+          phone: null,
+          requester_id: undefined,
+          posted_by_user_id: t.posted_by_user_id || null,
+          posted_by_username: t.posted_by_username || null,
+          posted_by_first_name: t.posted_by_first_name || null,
+          posted_by_last_name: t.posted_by_last_name || null,
+          contactLocked: !canRevealContact && !alreadyPlatformConnected,
+          alreadyPlatformConnected,
+          connectionStatus,
+        };
+      })
+    );
 
     res.json(rows);
   } catch (error) {
@@ -383,6 +422,31 @@ const softPostTutorWall = async ({
   }
 };
 
+async function applyPartnerForwardMeta(tutorId, body = {}, { forward = true } = {}) {
+  try {
+    const consent =
+      body.partner_forward_consent === true ||
+      body.partner_forward_consent === 1 ||
+      body.partner_forward_consent === "1" ||
+      body.partner_forward_consent === "true";
+    const mode = body.teaching_mode
+      ? String(body.teaching_mode).trim().toLowerCase()
+      : null;
+    await mysqlcon.promise().query(
+      `UPDATE tutors SET partner_forward_consent = ?, teaching_mode = COALESCE(?, teaching_mode) WHERE id = ?`,
+      [consent ? 1 : 0, mode, tutorId]
+    );
+    if (forward && consent) {
+      const {
+        forwardTutorNeedToPartners,
+      } = require("../service/partnerLeadForward.service");
+      await forwardTutorNeedToPartners(tutorId);
+    }
+  } catch (e) {
+    console.warn("applyPartnerForwardMeta:", e?.message || e);
+  }
+}
+
 const registerTutor = async (req, res) => {
   let { name, email, phone, subject, city, state, country, class: classList } = req.body;
 
@@ -392,6 +456,10 @@ const registerTutor = async (req, res) => {
 
   try {
     await ensureTutorConnectDefaults();
+    try {
+      const { ensureTutoringPartnerTables } = require("../utils/ensureTutoringPartners");
+      await ensureTutoringPartnerTables();
+    } catch (_) {}
 
     // Logged-in posters always own the listing under their account (ignore form email typos)
     const authedUserId = req.user?.id ? Number(req.user.id) : null;
@@ -478,7 +546,8 @@ const registerTutor = async (req, res) => {
         });
 
         invalidateTutorListCache();
-        
+        await applyPartnerForwardMeta(tutorId, req.body);
+
         return res.json({
           success: true,
           message: "Tutor profile updated with new subjects and/or classes.",
@@ -496,6 +565,7 @@ const registerTutor = async (req, res) => {
               createdAt = CURRENT_TIMESTAMP, updatedAt = CURRENT_TIMESTAMP WHERE id = ?`,
           [city, state, country || "India", tutor.id]
         );
+        await applyPartnerForwardMeta(tutorId, req.body);
         return res.json({
           success: true,
           message: "Tutor profile updated — searching matching tutors.",
@@ -596,6 +666,7 @@ const registerTutor = async (req, res) => {
       });
 
       invalidateTutorListCache();
+      await applyPartnerForwardMeta(tutorId, req.body);
 
       return res.json({
         success: true,
@@ -626,6 +697,7 @@ const registerTutor = async (req, res) => {
     );
 
     tutorId = result.insertId;
+    await applyPartnerForwardMeta(tutorId, req.body, { forward: false });
 
     console.log("tutorId", tutorId);
     // Generate OTP
@@ -718,6 +790,21 @@ const verifyTutorOTP = async (req, res) => {
     await DBMODELS.otp.destroy({ where: { id: otpRecord.id } });
 
     invalidateTutorListCache();
+
+    try {
+      const [rows] = await mysqlcon.promise().query(
+        `SELECT partner_forward_consent FROM tutors WHERE id = ? LIMIT 1`,
+        [tutorId]
+      );
+      if (rows[0]?.partner_forward_consent) {
+        const {
+          forwardTutorNeedToPartners,
+        } = require("../service/partnerLeadForward.service");
+        await forwardTutorNeedToPartners(tutorId);
+      }
+    } catch (fwdErr) {
+      console.warn("partner forward after OTP:", fwdErr?.message || fwdErr);
+    }
 
     res.json({
       success: true,
@@ -829,40 +916,130 @@ const deleteTutor = async (req, res) => {
 
 
 
-const getTutorById = (req, res) => {
+/** Public-safe tutor-need fields (never raw phone/email). */
+const sanitizeTutorNeedPublic = (row) => {
+  if (!row) return row;
+  return {
+    id: row.id,
+    name: row.name,
+    subject: row.subject,
+    class: row.class,
+    city: row.city,
+    state: row.state,
+    country: row.country,
+    isValid: row.isValid,
+    connectionStatus: row.connectionStatus,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    posted_by_user_id: row.posted_by_user_id || null,
+    email: null,
+    phone: null,
+    contactLocked: true,
+  };
+};
+
+/**
+ * Resolve contact for a tutor-need after connection accepted.
+ * Student posters → parent_phone only (frozen rule).
+ */
+const resolveTutorNeedContact = async (tutorRow) => {
+  const postedBy = tutorRow?.posted_by_user_id;
+  if (postedBy) {
+    const [users] = await mysqlcon.promise().query(
+      `SELECT u.id, u.role, u.email, u.phone, up.parent_phone
+       FROM users u
+       LEFT JOIN user_profiles up ON up.user_id = u.id
+       WHERE u.id = ? LIMIT 1`,
+      [postedBy]
+    );
+    const u = users?.[0];
+    if (u && String(u.role || "").toLowerCase() === "student") {
+      const parentPhone = u.parent_phone || null;
+      return {
+        name: tutorRow.name || null,
+        email: null,
+        phone: parentPhone,
+        contactField: "parent_phone",
+        hasParentPhone: Boolean(parentPhone),
+      };
+    }
+  }
+  // Non-student / guest poster on tutors table — phone only after connect (caller gates)
+  return {
+    name: tutorRow.name || null,
+    email: tutorRow.email || null,
+    phone: tutorRow.phone || null,
+    contactField: "listing",
+    hasParentPhone: false,
+  };
+};
+
+const getTutorById = async (req, res) => {
   try {
     const tutorId = req.params.id;
-    // Fixed SQL query - was missing column name after 'where'
-    const query = "SELECT * FROM tutors WHERE id = ?";
-    mysqlcon.query(query, [tutorId], (err, results) => {
-      if (err) {
-        console.error("Error fetching tutor:", err);
-        return res.status(500).json({
-          success: false,
-          error: "Database error",
-          message: "Failed to fetch tutor details",
-        });
-      }
+    const [results] = await mysqlcon.promise().query(
+      `SELECT id, name, email, phone, subject, class, city, state, country,
+              isValid, connectionStatus, requester_id, posted_by_user_id,
+              createdAt, updatedAt
+       FROM tutors WHERE id = ? LIMIT 1`,
+      [tutorId]
+    );
 
-      // Check if tutor exists
-      if (results.length === 0) {
-        return res.status(404).json({
-          success: false,
-          error: "Tutor not found",
-          message: "No tutor found with the provided ID",
-        });
-      }
+    if (!results.length) {
+      return res.status(404).json({
+        success: false,
+        error: "Tutor not found",
+        message: "No tutor found with the provided ID",
+      });
+    }
 
-      // Return the tutor data (first result since ID should be unique)
-      res.status(200).json({
+    const row = results[0];
+    const viewerId = req.user?.id;
+    const viewerRole = String(req.user?.role || "").toLowerCase();
+    const isAdmin = viewerRole === "admin" || viewerRole === "superadmin";
+    const isOwner =
+      viewerId &&
+      row.posted_by_user_id &&
+      Number(row.posted_by_user_id) === Number(viewerId);
+    const isAcceptedRequester =
+      viewerId &&
+      row.connectionStatus === "completed" &&
+      row.requester_id &&
+      Number(row.requester_id) === Number(viewerId);
+
+    if (isAdmin || isOwner) {
+      return res.status(200).json({
         success: true,
-        data: results[0],
+        data: row,
         message: "Tutor details fetched successfully",
       });
+    }
+
+    const publicData = sanitizeTutorNeedPublic(row);
+
+    if (isAcceptedRequester) {
+      const contact = await resolveTutorNeedContact(row);
+      return res.status(200).json({
+        success: true,
+        data: {
+          ...publicData,
+          email: contact.email,
+          phone: contact.phone,
+          contactLocked: !contact.phone && !contact.email,
+          contactField: contact.contactField,
+        },
+        message: "Tutor details fetched successfully",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: publicData,
+      message: "Tutor details fetched successfully",
     });
   } catch (error) {
     console.error("Error in getTutorById:", error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       error: "Server error",
       message: "An unexpected error occurred",
@@ -936,11 +1113,78 @@ const SendTutorConnect = async (req, res) => {
     }
 
     const tutor = tutorResult[0];
-    const receiverEmail = String(tutor.email || "").trim();
-    if (!receiverEmail) {
+
+    // Resolve poster account — email is optional (students use parent_phone / chat only)
+    let receiverUserId = tutor.posted_by_user_id
+      ? Number(tutor.posted_by_user_id)
+      : null;
+    let receiverEmail = String(tutor.email || "").trim();
+    let posterRole = "";
+    if (receiverUserId) {
+      try {
+        const [posterRows] = await mysqlcon.promise().query(
+          `SELECT id, email, role FROM users WHERE id = ? LIMIT 1`,
+          [receiverUserId]
+        );
+        const poster = posterRows?.[0];
+        if (poster) {
+          posterRole = String(poster.role || "").toLowerCase();
+          // Never use student account email for outreach (frozen privacy rule)
+          if (posterRole !== "student" && !receiverEmail) {
+            receiverEmail = String(poster.email || "").trim();
+          }
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    if (!receiverUserId && receiverEmail) {
+      try {
+        const [receiverUsers] = await mysqlcon.promise().query(
+          `SELECT id, role FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1`,
+          [receiverEmail]
+        );
+        if (receiverUsers?.[0]?.id) {
+          receiverUserId = Number(receiverUsers[0].id);
+          posterRole = String(receiverUsers[0].role || "").toLowerCase();
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    if (!receiverUserId && !receiverEmail) {
       return res.status(400).json({
         success: false,
-        message: "Poster contact email is missing",
+        message:
+          "This tutor request has no linked account. Try chat after the poster accepts, or ask them to update parent contact details.",
+      });
+    }
+
+    // Already platform-connected (or listing already completed with this teacher)
+    // → skip re-request; share contact / enable messaging
+    const alreadyPlatform =
+      receiverUserId &&
+      (await isPlatformConnected(senderUserId, receiverUserId));
+    const alreadyListing =
+      tutor.connectionStatus === "completed" &&
+      Number(tutor.requester_id) === Number(senderUserId);
+
+    if (alreadyPlatform || alreadyListing) {
+      if (tutor.connectionStatus !== "completed") {
+        await mysqlcon.promise().query(
+          `UPDATE tutors SET connectionStatus = 'completed', requester_id = ? WHERE id = ?`,
+          [senderUserId, tutorId]
+        );
+        invalidateTutorListCache();
+      }
+      const contact = await resolveTutorNeedContact(tutor);
+      return res.status(200).json({
+        success: true,
+        alreadyConnected: true,
+        message:
+          "You are already connected — messaging and parent contact are available.",
+        contact,
+        posted_by_user_id: receiverUserId,
       });
     }
 
@@ -981,12 +1225,71 @@ const SendTutorConnect = async (req, res) => {
     const resolvedReceiverName = receiverName || tutor.name || "there";
     const resolvedSenderEmail = senderEmail || req.user?.email;
 
-    // Persist request first so UI/status work even if SMTP is flaky
+    // Persist listing request first so Tutors UI/status work even if SMTP is flaky
     await mysqlcon.promise().query(
       `UPDATE tutors SET connectionStatus = 'pending', requester_id = ? WHERE id = ?`,
       [senderUserId, tutorId]
     );
     invalidateTutorListCache();
+
+    // Also create a real platform connection so Connections UI shows Received requests
+    let connectionId = null;
+    if (receiverUserId && receiverUserId !== Number(senderUserId)) {
+      try {
+        const [existingConn] = await mysqlcon.promise().query(
+          `SELECT id, status, sender_id, receiver_id FROM connections
+           WHERE (sender_id = ? AND receiver_id = ?)
+              OR (sender_id = ? AND receiver_id = ?)
+           ORDER BY id DESC LIMIT 1`,
+          [senderUserId, receiverUserId, receiverUserId, senderUserId]
+        );
+        const existing = existingConn?.[0];
+        if (existing && String(existing.status) === "accepted") {
+          // Race: already accepted elsewhere — mark listing completed
+          await mysqlcon.promise().query(
+            `UPDATE tutors SET connectionStatus = 'completed', requester_id = ? WHERE id = ?`,
+            [senderUserId, tutorId]
+          );
+          invalidateTutorListCache();
+          const contact = await resolveTutorNeedContact(tutor);
+          return res.status(200).json({
+            success: true,
+            alreadyConnected: true,
+            message:
+              "You are already connected — messaging and parent contact are available.",
+            contact,
+            posted_by_user_id: receiverUserId,
+          });
+        }
+        if (existing && String(existing.status) === "pending") {
+          connectionId = existing.id;
+          // Ensure teacher is the sender so student sees it under Received
+          if (Number(existing.sender_id) !== Number(senderUserId)) {
+            // Student already sent → leave as-is (teacher can accept in Connections)
+            connectionId = existing.id;
+          }
+        } else if (existing && String(existing.status) === "rejected") {
+          await mysqlcon.promise().query(
+            `UPDATE connections
+             SET status = 'pending', sender_id = ?, receiver_id = ?, updatedAt = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [senderUserId, receiverUserId, existing.id]
+          );
+          connectionId = existing.id;
+        } else {
+          const [ins] = await mysqlcon.promise().query(
+            `INSERT INTO connections (sender_id, receiver_id) VALUES (?, ?)`,
+            [senderUserId, receiverUserId]
+          );
+          connectionId = ins?.insertId || null;
+        }
+      } catch (connErr) {
+        console.error(
+          "tutor connect: platform connection insert failed:",
+          connErr?.message || connErr
+        );
+      }
+    }
 
     // Count this teacher as listing + contact viewer
     try {
@@ -1003,51 +1306,49 @@ const SendTutorConnect = async (req, res) => {
       console.error("tutor connect view count:", viewErr?.message || viewErr);
     }
 
-    // In-app notification to poster account
+    // In-app notification → Connections UI (contentId = connection id for deep-link)
     try {
-      let receiverUserId = tutor.posted_by_user_id
-        ? Number(tutor.posted_by_user_id)
-        : null;
-      if (!receiverUserId) {
-        const [receiverUsers] = await mysqlcon.promise().query(
-          `SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1`,
-          [receiverEmail]
-        );
-        receiverUserId = receiverUsers?.[0]?.id
-          ? Number(receiverUsers[0].id)
-          : null;
-      }
       if (receiverUserId && receiverUserId !== Number(senderUserId)) {
-        await insertNotification({
-          senderId: senderUserId,
-          receiverId: receiverUserId,
-          type: 4,
-          contentId: tutorId,
-          message: `${resolvedSenderName} wants to connect about your tutor request`,
-        });
+        if (connectionId) {
+          await notifyConnectionRequest(
+            senderUserId,
+            receiverUserId,
+            connectionId
+          );
+        } else {
+          await insertNotification({
+            senderId: senderUserId,
+            receiverId: receiverUserId,
+            type: 4,
+            contentId: tutorId,
+            message: `${resolvedSenderName} sent you a connection request`,
+          });
+        }
       } else if (!receiverUserId) {
         console.warn(
-          "tutor connect: no account for poster email",
-          receiverEmail
+          "tutor connect: no poster account id; email-only notify",
+          receiverEmail || "(none)"
         );
       }
     } catch (notifyErr) {
       console.error("tutor connect notify:", notifyErr?.message || notifyErr);
     }
 
-    // Email is best-effort — do not fail the connect if SMTP fails
-    try {
-      await sendTutorConnectRequest(
-        receiverEmail,
-        subject || "New connection Request",
-        resolvedSenderName,
-        resolvedReceiverName,
-        resolvedSenderEmail,
-        senderUserId,
-        frontendUrl || "https://www.eksathi.com/"
-      );
-    } catch (mailErr) {
-      console.error("tutor connect email:", mailErr?.message || mailErr);
+    // Email is best-effort and skipped for student posters (parent_phone / chat only)
+    if (receiverEmail && posterRole !== "student") {
+      try {
+        await sendTutorConnectRequest(
+          receiverEmail,
+          subject || "New connection Request",
+          resolvedSenderName,
+          resolvedReceiverName,
+          resolvedSenderEmail,
+          senderUserId,
+          frontendUrl || "https://www.eksathi.com/"
+        );
+      } catch (mailErr) {
+        console.error("tutor connect email:", mailErr?.message || mailErr);
+      }
     }
 
     return res.status(200).json({
@@ -1200,6 +1501,41 @@ const AcceptTutorRequest = async (req, res) => {
           });
         }
 
+        // Mirror accept onto platform connections (so Connections UI stays in sync)
+        try {
+          const [needRows] = await mysqlcon.promise().query(
+            `SELECT requester_id, posted_by_user_id FROM tutors WHERE id = ? LIMIT 1`,
+            [parseInt(tutorId, 10)]
+          );
+          const requesterId = needRows?.[0]?.requester_id;
+          const posterId = needRows?.[0]?.posted_by_user_id || userId;
+          if (requesterId && posterId) {
+            const [connRows] = await mysqlcon.promise().query(
+              `SELECT id, status FROM connections
+               WHERE (sender_id = ? AND receiver_id = ?)
+                  OR (sender_id = ? AND receiver_id = ?)
+               ORDER BY id DESC LIMIT 1`,
+              [requesterId, posterId, posterId, requesterId]
+            );
+            if (connRows?.[0]?.id && String(connRows[0].status) === "pending") {
+              await mysqlcon.promise().query(
+                `UPDATE connections SET status = 'accepted', updatedAt = CURRENT_TIMESTAMP WHERE id = ?`,
+                [connRows[0].id]
+              );
+              notifyConnectionAccepted(
+                requesterId,
+                posterId,
+                connRows[0].id
+              ).catch(() => {});
+            }
+          }
+        } catch (syncErr) {
+          console.error(
+            "AcceptTutorRequest connection sync:",
+            syncErr?.message || syncErr
+          );
+        }
+
         // Send confirmation emails (optional - you can remove this if you don't have user table)
         try {
           await sendConnectionAcceptedEmails(
@@ -1243,7 +1579,8 @@ const RejectTutorRequest = async (req, res) => {
     }
 
     // Check if tutor exists and has pending status - SECURE QUERY
-    const checkTutorQuery = "SELECT id, connectionStatus FROM tutors WHERE id = ?";
+    const checkTutorQuery =
+      "SELECT id, connectionStatus, requester_id, posted_by_user_id FROM tutors WHERE id = ?";
     mysqlcon.query(checkTutorQuery, [parseInt(tutorId)], (err, tutorResult) => {
       if (err) {
         console.error("Error checking tutor:", err);
@@ -1269,9 +1606,13 @@ const RejectTutorRequest = async (req, res) => {
         });
       }
 
+      const requesterId = tutor.requester_id;
+      const posterId = tutor.posted_by_user_id || userId;
+
       // Reset tutor status to 'process' - SECURE QUERY
-      const updateTutorQuery = 'UPDATE tutors SET connectionStatus = ? WHERE id = ?';
-      mysqlcon.query(updateTutorQuery, ['process', parseInt(tutorId)], (err, updateResult) => {
+      const updateTutorQuery =
+        "UPDATE tutors SET connectionStatus = ?, requester_id = NULL WHERE id = ?";
+      mysqlcon.query(updateTutorQuery, ['process', parseInt(tutorId)], async (err, updateResult) => {
         if (err) {
           console.error("Error updating tutor status:", err);
           return res.status(500).json({
@@ -1285,6 +1626,26 @@ const RejectTutorRequest = async (req, res) => {
             success: false,
             message: "Tutor not found",
           });
+        }
+
+        // Mirror reject onto platform connections
+        if (requesterId && posterId) {
+          try {
+            await mysqlcon.promise().query(
+              `UPDATE connections SET status = 'rejected', updatedAt = CURRENT_TIMESTAMP
+               WHERE status = 'pending'
+                 AND (
+                   (sender_id = ? AND receiver_id = ?)
+                   OR (sender_id = ? AND receiver_id = ?)
+                 )`,
+              [requesterId, posterId, posterId, requesterId]
+            );
+          } catch (syncErr) {
+            console.error(
+              "RejectTutorRequest connection sync:",
+              syncErr?.message || syncErr
+            );
+          }
         }
 
         return res.status(200).json({
@@ -1612,11 +1973,68 @@ const recordTutorNeedView = async (req, res) => {
 
     if (viewType === "contact") {
       const role = String(req.user?.role || "").toLowerCase();
-      if (role !== "teacher" && role !== "professional") {
+      let canContact = role === "teacher" || role === "professional";
+      if (!canContact && role === "student") {
+        try {
+          const { getAgeFromDob } = require("../utils/profilePrivacy");
+          const [prof] = await mysqlcon.promise().query(
+            `SELECT offers_teaching, dob FROM user_profiles WHERE user_id = ? LIMIT 1`,
+            [viewerId]
+          );
+          const offers =
+            prof[0]?.offers_teaching === 1 ||
+            prof[0]?.offers_teaching === true ||
+            prof[0]?.offers_teaching === "1";
+          const age = getAgeFromDob(prof[0]?.dob);
+          canContact = offers && age !== null && age >= 18;
+        } catch (_) {
+          canContact = false;
+        }
+      }
+      if (!canContact) {
         return res.status(403).json({
           success: false,
-          message: "Only teachers and professionals can view contact details",
+          message:
+            "Only teachers, professionals, and dual students (18+) can view contact details",
         });
+      }
+
+      const [tutorRows] = await mysqlcon.promise().query(
+        `SELECT id, name, email, phone, connectionStatus, requester_id, posted_by_user_id
+         FROM tutors WHERE id = ? LIMIT 1`,
+        [tutorId]
+      );
+      const need = tutorRows?.[0];
+      if (!need) {
+        return res.status(404).json({ success: false, message: "Tutor need not found" });
+      }
+      const accepted =
+        need.connectionStatus === "completed" &&
+        need.requester_id &&
+        Number(need.requester_id) === Number(viewerId);
+      const platformOk =
+        need.posted_by_user_id &&
+        (await isPlatformConnected(viewerId, need.posted_by_user_id));
+      if (!accepted && !platformOk) {
+        return res.status(403).json({
+          success: false,
+          message:
+            "Connect and wait for acceptance before viewing contact details.",
+          contact: null,
+          contactLocked: true,
+        });
+      }
+      // Sync listing status if platform-connected but listing still open
+      if (platformOk && !accepted) {
+        try {
+          await mysqlcon.promise().query(
+            `UPDATE tutors SET connectionStatus = 'completed', requester_id = ? WHERE id = ?`,
+            [viewerId, tutorId]
+          );
+          invalidateTutorListCache();
+        } catch (_) {
+          /* ignore */
+        }
       }
     }
 
@@ -1642,19 +2060,15 @@ const recordTutorNeedView = async (req, res) => {
       else summary.listingViews = Number(row.cnt) || 0;
     });
 
-    // Optionally return contact when authorized reveal
     let contact = null;
     if (viewType === "contact") {
       const [tutorRows] = await mysqlcon.promise().query(
-        `SELECT email, phone, name FROM tutors WHERE id = ? LIMIT 1`,
+        `SELECT id, name, email, phone, posted_by_user_id, connectionStatus, requester_id
+         FROM tutors WHERE id = ? LIMIT 1`,
         [tutorId]
       );
       if (tutorRows?.[0]) {
-        contact = {
-          email: tutorRows[0].email,
-          phone: tutorRows[0].phone,
-          name: tutorRows[0].name,
-        };
+        contact = await resolveTutorNeedContact(tutorRows[0]);
       }
     }
 
@@ -1662,6 +2076,7 @@ const recordTutorNeedView = async (req, res) => {
       success: true,
       ...summary,
       contact,
+      contactLocked: viewType === "contact" ? !contact?.phone && !contact?.email : undefined,
     });
   } catch (error) {
     console.error("Error recording tutor need view:", error);

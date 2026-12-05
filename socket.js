@@ -33,6 +33,24 @@ const io = require("socket.io")(http, {
 
 let onlineUsers = [];
 
+/** Support createJWT({data}), {id}, and {userId} token shapes */
+const extractJwtUser = (verified) => {
+  if (!verified || typeof verified !== "object") return null;
+  const raw = verified.data && typeof verified.data === "object"
+    ? verified.data
+    : verified;
+  const id = raw.id ?? raw.userId ?? raw.user_id ?? verified.userId;
+  if (id == null || id === "") return null;
+  return {
+    id,
+    email: raw.email || verified.email,
+    first_name: raw.first_name || verified.first_name,
+    last_name: raw.last_name || verified.last_name,
+    username: raw.username || verified.username,
+    role: raw.role || verified.role,
+  };
+};
+
 // ============================================
 // USER MANAGEMENT FUNCTIONS
 // ============================================
@@ -109,52 +127,55 @@ const addNewUser = (userData, socketId) => {
   return onlineUsers[existingUserIndex !== -1 ? existingUserIndex : onlineUsers.length - 1];
 };
 
-// Remove user by socket ID
+// Remove user by socket ID — keep showing online during short reconnect grace
 const removeUser = (socketId) => {
   const index = onlineUsers.findIndex(
     (user) => user.userData.socketId === socketId
   );
 
-  if (index !== -1) {
-    const user = onlineUsers[index];
-    const userId = user.userData.id;
+  if (index === -1) {
+    console.log(`⚠️ User with socket ID ${socketId} not found in online users`);
+    return;
+  }
 
-    console.log(`👋 Removing user: ${user.userData.email} (Socket: ${socketId})`);
+  const userId = onlineUsers[index].userData.id;
+  const email = onlineUsers[index].userData.email;
+  console.log(`👋 Socket disconnect (grace): ${email} (Socket: ${socketId})`);
 
-    // Mark as offline instead of removing immediately
-    onlineUsers[index].userData.is_online = false;
-    onlineUsers[index].userData.last_seen = new Date().toISOString();
+  // Do NOT flip is_online=false here — that made peers flash Offline during refresh.
+  // Only drop the roster entry if this socket never reconnects.
+  setTimeout(() => {
+    const stillExists = onlineUsers.findIndex(
+      (u) => u.userData.socketId === socketId
+    );
+    if (stillExists === -1) return; // already replaced by a new socket via ADD_USER
 
-    // Remove after 5 seconds to allow for reconnection
-    setTimeout(() => {
-      const stillExists = onlineUsers.findIndex(
-        (u) => u.userData.socketId === socketId
-      );
-      if (stillExists !== -1 && !onlineUsers[stillExists].userData.is_online) {
-        onlineUsers.splice(stillExists, 1);
-        console.log(`🗑️ Permanently removed user after timeout: ${user.userData.email}`);
-        io.emit("USER_ADDED", onlineUsers);
-      }
-    }, 5000);
+    onlineUsers.splice(stillExists, 1);
+    console.log(`🗑️ Removed after grace: ${email}`);
+    io.emit("USER_ADDED", onlineUsers);
 
-    if (mysqlcon) {
+    const stillOnline = onlineUsers.some(
+      (u) => String(u.userData?.id) === String(userId)
+    );
+    if (!stillOnline && mysqlcon) {
       try {
-        const query = `UPDATE users SET is_online = 'false', updatedAt = NOW() WHERE id = ?`;
-        mysqlcon.query(query, [userId], (err, result) => {
-          if (err) {
-            // BUG FIX 4: was userData?.id (undefined in this scope) — use userId instead
-            console.error(`❌ Database error updating online status for user ${userId}:`, err);
+        mysqlcon.query(
+          `UPDATE users SET is_online = 'false', updatedAt = NOW() WHERE id = ?`,
+          [userId],
+          (err) => {
+            if (err) {
+              console.error(
+                `❌ Database error updating online status for user ${userId}:`,
+                err
+              );
+            }
           }
-        });
+        );
       } catch (error) {
         console.log("Error while removing user", error);
       }
     }
-
-    console.log(`👥 Remaining online users: ${onlineUsers.length}`);
-  } else {
-    console.log(`⚠️ User with socket ID ${socketId} not found in online users`);
-  }
+  }, 8000);
 };
 
 // Get user by ID
@@ -177,6 +198,58 @@ const getUser = (userId) => {
   }
 
   return user;
+};
+
+/** All roster entries for a user (covers multi-tab / stale duplicates). */
+const getUsersById = (userId) =>
+  onlineUsers.filter((u) => String(u.userData?.id) === String(userId));
+
+const emitToUserId = (userId, event, payload, { skipSocketId } = {}) => {
+  const matches = getUsersById(userId);
+  let sent = 0;
+  for (const entry of matches) {
+    const sid = entry?.userData?.socketId;
+    if (!sid || (skipSocketId && sid === skipSocketId)) continue;
+    io.to(sid).emit(event, payload);
+    sent += 1;
+  }
+  return sent;
+};
+
+/** Canonical + legacy DM room keys (matches FE utils/messageRoom.js). */
+const messageRoomKeys = (idA, idB) => {
+  const a = String(idA ?? "");
+  const b = String(idB ?? "");
+  if (!a || !b) return [];
+  const na = Number(a);
+  const nb = Number(b);
+  const canonical =
+    Number.isFinite(na) && Number.isFinite(nb)
+      ? na <= nb
+        ? `${a}${b}`
+        : `${b}${a}`
+      : a <= b
+        ? `${a}${b}`
+        : `${b}${a}`;
+  return [...new Set([canonical, `${a}${b}`, `${b}${a}`].filter(Boolean))];
+};
+
+/** True if any of the user's live sockets has joined one of the rooms. */
+const isUserInRooms = (userId, roomKeys) => {
+  const keys = (Array.isArray(roomKeys) ? roomKeys : [roomKeys])
+    .filter(Boolean)
+    .map(String);
+  if (!keys.length || userId == null || userId === "") return false;
+  for (const entry of getUsersById(userId)) {
+    const sid = entry?.userData?.socketId;
+    if (!sid) continue;
+    const sock = io.sockets.sockets.get(sid);
+    if (!sock?.rooms) continue;
+    for (const key of keys) {
+      if (sock.rooms.has(key)) return true;
+    }
+  }
+  return false;
 };
 
 // ============================================
@@ -233,6 +306,18 @@ const InitSocket = () => {
     // ============================================
     // USER REGISTRATION
     // ============================================
+    socket.on("JOIN_ROOM", (payload) => {
+      const room = payload?.room != null ? String(payload.room) : "";
+      if (!room) return;
+      socket.join(room);
+    });
+
+    socket.on("LEAVE_ROOM", (payload) => {
+      const room = payload?.room != null ? String(payload.room) : "";
+      if (!room) return;
+      socket.leave(room);
+    });
+
     socket.on("ADD_USER", async (userData) => {
       if (!userData) {
         socket.emit("CONNECTION_ERROR", {
@@ -266,9 +351,8 @@ const InitSocket = () => {
         return;
       }
 
-      const jwtUser = verified?.data || verified;
-      const boundId = jwtUser?.id;
-      if (!boundId) {
+      const jwtUser = extractJwtUser(verified);
+      if (!jwtUser?.id) {
         socket.emit("CONNECTION_ERROR", {
           error: "Unauthorized",
           message: "Token missing user id",
@@ -277,7 +361,7 @@ const InitSocket = () => {
       }
 
       const safeUser = {
-        id: boundId,
+        id: jwtUser.id,
         email: jwtUser.email || userData.email,
         first_name: userData.first_name || jwtUser.first_name,
         last_name: userData.last_name || jwtUser.last_name,
@@ -291,10 +375,11 @@ const InitSocket = () => {
       socket.emit("CONNECTION_SUCCESS", {
         message: "Socket connection established and user added",
         socketId: socket.id,
-        userId: boundId,
+        userId: jwtUser.id,
         timestamp: new Date().toISOString(),
         onlineUsersCount: onlineUsers.length,
         userData: addedUser.userData,
+        onlineUsers,
       });
 
       io.emit("USER_ADDED", onlineUsers);
@@ -303,12 +388,43 @@ const InitSocket = () => {
     // ============================================
     // HEARTBEAT HANDLING
     // ============================================
-    socket.on("USER_HEARTBEAT", () => {
+    socket.on("USER_HEARTBEAT", async (payload) => {
       // Heartbeat only for this socket's registered user
-      const userIndex = onlineUsers.findIndex(
+      let userIndex = onlineUsers.findIndex(
         (user) =>
           user.userData?.socketId === socket.id || user.socketId === socket.id
       );
+
+      // Auto re-register if roster was lost (refresh / grace removal race)
+      if (userIndex === -1) {
+        const rawToken =
+          payload?.token ||
+          socket.handshake?.auth?.token ||
+          (socket.handshake?.headers?.authorization || "").replace(
+            /^Bearer\s+/i,
+            ""
+          );
+        if (rawToken && process.env.JWT_SECRET) {
+          try {
+            const verified = await verifyJWT(
+              String(rawToken).replace(/^Bearer\s+/i, ""),
+              process.env.JWT_SECRET
+            );
+            const jwtUser = extractJwtUser(verified);
+            if (jwtUser?.id) {
+              addNewUser(jwtUser, socket.id);
+              io.emit("USER_ADDED", onlineUsers);
+              userIndex = onlineUsers.findIndex(
+                (user) =>
+                  user.userData?.socketId === socket.id ||
+                  user.socketId === socket.id
+              );
+            }
+          } catch (_) {
+            /* ignore */
+          }
+        }
+      }
 
       if (userIndex !== -1) {
         const uid = onlineUsers[userIndex].userData.id;
@@ -362,19 +478,10 @@ const InitSocket = () => {
               String(rawToken).replace(/^Bearer\s+/i, ""),
               process.env.JWT_SECRET
             );
-            const jwtUser = verified?.data || verified;
+            const jwtUser = extractJwtUser(verified);
             if (jwtUser?.id) {
-              registered = addNewUser(
-                {
-                  id: jwtUser.id,
-                  email: jwtUser.email,
-                  first_name: jwtUser.first_name,
-                  last_name: jwtUser.last_name,
-                  username: jwtUser.username,
-                  role: jwtUser.role,
-                },
-                socket.id
-              );
+              registered = addNewUser(jwtUser, socket.id);
+              io.emit("USER_ADDED", onlineUsers);
             }
           } catch (_) {
             /* fall through to error */
@@ -390,7 +497,11 @@ const InitSocket = () => {
         return;
       }
       const boundSenderId = registered.userData.id;
-      const boundRole = registered.userData.role || msg.sender_role;
+      const boundRole = String(
+        registered.userData.role || msg.sender_role || ""
+      )
+        .toLowerCase()
+        .trim();
       msg.sender = boundSenderId;
       if (boundRole === "institute") {
         msg.sender_institute_id = boundSenderId;
@@ -399,7 +510,13 @@ const InitSocket = () => {
       } else {
         msg.sender_user_id = boundSenderId;
         msg.sender_institute_id = null;
-        msg.sender_role = boundRole || msg.sender_role;
+        // Default unknown/empty roles to teacher so saveMsg uses users FK
+        msg.sender_role = boundRole || "teacher";
+      }
+      if (msg.receiver_role) {
+        msg.receiver_role = String(msg.receiver_role).toLowerCase().trim();
+      } else {
+        msg.receiver_role = "student";
       }
 
       console.log("📨 Message received:", {
@@ -452,24 +569,87 @@ const InitSocket = () => {
 
       console.log("📤 Prepared message to send:", messageToSend);
 
-      // Always ack the sending socket; also fan out via roster socketIds
+      // Always ack the sending socket
       socket.emit("MESSAGE_SAVED", savedMessage);
       socket.emit("RECEIVED_MSG", messageToSend);
 
-      const sender = getUser(msg.sender);
-      if (
-        sender?.userData?.socketId &&
-        sender.userData.socketId !== socket.id
-      ) {
-        io.to(sender.userData.socketId).emit("RECEIVED_MSG", messageToSend);
+      const receiverId = msg.receiver;
+      const roomKey = String(
+        messageToSend.room || messageToSend.room_id || msg.room || ""
+      );
+
+      // Fan-out: room (if joined) + every roster socket for sender/receiver
+      if (roomKey) {
+        socket.join(roomKey);
+        io.to(roomKey).emit("RECEIVED_MSG", messageToSend);
+      }
+      emitToUserId(msg.sender, "RECEIVED_MSG", messageToSend, {
+        skipSocketId: socket.id,
+      });
+      const delivered = emitToUserId(receiverId, "RECEIVED_MSG", messageToSend, {
+        skipSocketId: socket.id,
+      });
+      if (!delivered) {
+        console.log(`⚠️ Receiver ${receiverId} is offline or not found`);
       }
 
-      const receiver = getUser(msg.receiver);
-      // Deliver whenever peer has an active socket — roster membership is enough
-      if (receiver?.userData?.socketId) {
-        io.to(receiver.userData.socketId).emit("RECEIVED_MSG", messageToSend);
-      } else {
-        console.log(`⚠️ Receiver ${msg.receiver} is offline or not found`);
+      // Skip inbox notification when receiver already has this chat open
+      const openRooms = [
+        ...messageRoomKeys(boundSenderId, receiverId),
+        roomKey,
+      ].filter(Boolean);
+      if (isUserInRooms(receiverId, openRooms)) {
+        return;
+      }
+
+      // Persist + push an in-app notification so offline/student inbox still sees it
+      try {
+        const senderName =
+          [registered.userData.first_name, registered.userData.last_name]
+            .filter(Boolean)
+            .join(" ")
+            .trim() ||
+          registered.userData.username ||
+          "Someone";
+        const preview = String(
+          messageToSend.message || messageToSend.msg || ""
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 80);
+        const notifMsg = preview
+          ? `${senderName}: ${preview}`
+          : `${senderName} sent you a message`;
+
+        const notification = await createNotification(
+          boundRole || "teacher",
+          msg.receiver_role || "student",
+          boundSenderId,
+          receiverId,
+          10, // message
+          messageToSend.id || null,
+          notifMsg
+        );
+
+        const notificationData = {
+          id: notification?.id || notification,
+          message: notifMsg,
+          notification_type: 10,
+          type: 10,
+          content_id: messageToSend.id || null,
+          sender_id: boundSenderId,
+          receiver_id: receiverId,
+          sender_name: senderName,
+          is_read: 0,
+          createdAt: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+        };
+        pushNotificationToUser(receiverId, notificationData);
+      } catch (notifErr) {
+        console.error(
+          "message notification failed:",
+          notifErr?.message || notifErr
+        );
       }
     });
 
@@ -827,4 +1007,15 @@ const pushNotificationToUser = (userId, notificationData) => {
 
 const getIO = () => io;
 
-module.exports = { app, http, InitSocket, pushNotificationToUser, getUser, getIO };
+module.exports = {
+  app,
+  http,
+  InitSocket,
+  pushNotificationToUser,
+  getUser,
+  getUsersById,
+  emitToUserId,
+  messageRoomKeys,
+  isUserInRooms,
+  getIO,
+};
