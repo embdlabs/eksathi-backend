@@ -3578,66 +3578,51 @@ const getJobProfiles = (req, res) => {
 
 // NEW
 
+/** Recent experts for lightweight widgets — keep query small and self-contained. */
 const getRecentUsers = async (req, res) => {
-  const limit = req.query.limit || 3; // Number of recent users to retrieve
+  const limit = Math.min(
+    Math.max(parseInt(req.query.limit, 10) || 3, 1),
+    20
+  );
 
-  // SQL query to fetch recent users - ORDERED BY registration date
-  const query = `SELECT DISTINCT
-    u.id,
-    u.first_name,
-    u.last_name,
-    u.avatar_url,
-    u.location,
-    u.username,
-    u.role,
-    u.show_contact_details,
-    u.created_at,  // Make sure this field exists in your users table
-    up.education,
-    up.profession,
-    (SELECT COUNT(*) FROM user_profiles) AS total_users
-    FROM users AS u 
+  const query = `
+    SELECT
+      u.id,
+      u.first_name,
+      u.last_name,
+      u.avatar_url,
+      u.location,
+      u.username,
+      u.role,
+      u.show_contact_details,
+      u.createdAt,
+      up.education,
+      up.profession
+    FROM users AS u
     INNER JOIN user_profiles AS up ON u.id = up.user_id
-    LEFT JOIN skills AS s ON u.id = s.user_id
-    WHERE 1 = 1
-    ${verifyValue(userRoleCondition) ? ` AND (${userRoleCondition})` : ""}
-    ${verifyValue(ratings) ? ` AND up.rating = '${ratings}'` : ""}
-    ${verifyValue(location) ? ` AND u.location LIKE '%${location}%'` : ""}
-    ${
-      verifyValue(skill)
-        ? ` AND s.skill_name = '${skill}' AND s.proficiency_level = 'Expert'`
-        : ""
-    }
-    ORDER BY u.created_at DESC  -- Order by registration date (newest first)
-    LIMIT ${limit}  -- Limit to the specified number of users
-    `;
+    WHERE u.role IN ('teacher', 'professional')
+      AND (u.status IS NULL OR u.status = 'active' OR u.status = 'Active')
+    ORDER BY u.createdAt DESC
+    LIMIT ?
+  `;
 
   try {
-    // Execute query
-    mysqlcon.query(query, async (err, results) => {
-      if (err) {
-        console.error("Error fetching recent users: ", err);
-        return res.status(500).json({ message: "Internal Server Error" });
-      }
-
-      for (let i = 0; i < results.length; i++) {
-        const expertise = await findExpertise(results[i].id);
-        results[i].expertise = expertise[0]?.skill_name
-          ? expertise[0].skill_name.split(", ")
-          : [];
-        let rating = await findUserRating(results[i].id);
-        results[i].rating = parseFloat(rating);
-        const lastActive = await getLastActive(results[i].id);
-        results[i].last_active = lastActive;
-      }
-
-      // Send the recent users as the API response
-      res.status(200).json({
-        message: "Users Found",
-        results,
-      });
+    const [results] = await mysqlcon.promise().query(query, [limit]);
+    for (let i = 0; i < results.length; i++) {
+      const expertise = await findExpertise(results[i].id);
+      results[i].expertise = expertise[0]?.skill_name
+        ? expertise[0].skill_name.split(", ")
+        : [];
+      const rating = await findUserRating(results[i].id);
+      results[i].rating = parseFloat(rating) || 0;
+      results[i].last_active = await getLastActive(results[i].id);
+    }
+    return res.status(200).json({
+      message: "Users Found",
+      results,
     });
   } catch (error) {
-    console.error("Error fetching recent users: ", error);
+    console.error("Error fetching recent users: ", error?.message || error);
     return res.status(500).json({ message: "Internal Server Error" });
   }
 };
