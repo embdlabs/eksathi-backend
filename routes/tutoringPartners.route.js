@@ -10,8 +10,20 @@ const {
   upload,
   ImageReduce,
   uploadPartnerDoc,
-  savePartnerDoc,
+  validatePartnerDocFile,
 } = require("../utils/upload");
+
+const handlePartnerDocMulter = (req, res, next) => {
+  uploadPartnerDoc.single("document")(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === "LIMIT_FILE_SIZE") {
+      return res.status(400).json({ message: "Document must be under 5MB" });
+    }
+    return res.status(400).json({
+      message: err.message || "Invalid document upload",
+    });
+  });
+};
 
 // Auth (public)
 router.post("/auth/signup", ctrl.signup);
@@ -31,9 +43,14 @@ router.put(
 router.post(
   "/me/kyc-docs",
   routeVerifierJwt,
-  uploadPartnerDoc.single("document"),
-  savePartnerDoc,
+  handlePartnerDocMulter,
+  validatePartnerDocFile,
   ctrl.uploadKycDocument
+);
+router.get(
+  "/me/kyc-docs/:docId/file",
+  routeVerifierJwt,
+  ctrl.downloadKycDocument
 );
 router.delete(
   "/me/kyc-docs/:docId",
@@ -59,6 +76,18 @@ router.get(
   routeVerifierJwt,
   authorizeRole(["superadmin", "admin"]),
   ctrl.adminGet
+);
+router.get(
+  "/admin/:partnerId/kyc-docs/:docId/file",
+  routeVerifierJwt,
+  authorizeRole(["superadmin", "admin"]),
+  ctrl.downloadKycDocument
+);
+router.delete(
+  "/admin/:partnerId/kyc-docs/:docId",
+  routeVerifierJwt,
+  authorizeRole(["superadmin", "admin"]),
+  ctrl.removeKycDocument
 );
 router.put(
   "/admin/:id",

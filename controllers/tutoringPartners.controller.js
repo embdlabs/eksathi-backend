@@ -12,8 +12,17 @@ const {
   ensureTutoringPartnerTables,
 } = require("../utils/ensureTutoringPartners");
 const { getAgeFromDob } = require("../utils/profilePrivacy");
+const fs = require("fs");
+const path = require("path");
+const {
+  finalizePartnerKycFile,
+  resolveKycDiskPath,
+  contentTypeForPath,
+  safeUnlink,
+} = require("../utils/partnerKycStorage");
 
 const ROLE = "tutoring_partner";
+const ADMIN_ROLES = ["admin", "superadmin"];
 
 const publicCard = (row, profile) => ({
   id: row.id,
@@ -342,25 +351,37 @@ const getMe = async (req, res) => {
 
 const parseKycDocs = (raw) => {
   const list = safeJson(raw, []);
-  return Array.isArray(list) ? list.filter((d) => d && d.url) : [];
+  return Array.isArray(list)
+    ? list.filter((d) => d && (d.id || d.url || d.storedName))
+    : [];
 };
+
+const findDocInList = (docs, docId) =>
+  (docs || []).find((d) => String(d?.id) === String(docId));
+
+const isAdminUser = (user) => ADMIN_ROLES.includes(user?.role);
 
 /** Append a KYC/business document to partner profile (PDF or image). */
 const uploadKycDocument = async (req, res) => {
+  const tmpPath = req.file?.path || null;
   try {
     await ensureTutoringPartnerTables();
     if (req.user?.role !== ROLE) {
+      safeUnlink(tmpPath);
       return res.status(403).json({ message: "Tutoring Partner only" });
     }
     const partner = await loadPartner(req.user.id);
-    if (!partner) return res.status(404).json({ message: "Not found" });
+    if (!partner) {
+      safeUnlink(tmpPath);
+      return res.status(404).json({ message: "Not found" });
+    }
     if (["Suspended", "Rejected"].includes(partner.status)) {
+      safeUnlink(tmpPath);
       return res.status(403).json({
         message: "Account cannot be updated in this status",
       });
     }
-    const fileUrl = req.file?.url || null;
-    if (!fileUrl) {
+    if (!tmpPath || !fs.existsSync(tmpPath)) {
       return res.status(400).json({
         message: "Document file required (PDF or JPG/PNG, max 5MB)",
       });
@@ -369,44 +390,91 @@ const uploadKycDocument = async (req, res) => {
       .trim()
       .slice(0, 64);
     const originalName = String(
-      req.body?.original_name || req.file?.filename || "document"
+      req.body?.original_name || req.file?.originalname || "document"
     ).slice(0, 255);
 
-    let profile = await loadProfile(partner.id);
-    if (!profile) {
-      await mysqlcon.promise().query(
-        `INSERT INTO tutoring_partner_profiles (tutoring_partner_id) VALUES (?)`,
+    const conn = await mysqlcon.promise().getConnection();
+    let finalized = null;
+    try {
+      await conn.beginTransaction();
+
+      // Ensure profile row exists
+      const [existing] = await conn.query(
+        `SELECT id, kyc_docs_json FROM tutoring_partner_profiles
+         WHERE tutoring_partner_id = ? LIMIT 1 FOR UPDATE`,
         [partner.id]
       );
-      profile = await loadProfile(partner.id);
-    }
+      if (!existing[0]) {
+        await conn.query(
+          `INSERT INTO tutoring_partner_profiles (tutoring_partner_id) VALUES (?)`,
+          [partner.id]
+        );
+      }
 
-    const docs = parseKycDocs(profile?.kyc_docs_json);
-    if (docs.length >= 8) {
-      return res.status(400).json({
-        message: "Maximum 8 documents allowed. Remove one to add another.",
+      const [locked] = await conn.query(
+        `SELECT kyc_docs_json FROM tutoring_partner_profiles
+         WHERE tutoring_partner_id = ? LIMIT 1 FOR UPDATE`,
+        [partner.id]
+      );
+      const docs = parseKycDocs(locked[0]?.kyc_docs_json);
+      if (docs.length >= 8) {
+        await conn.rollback();
+        safeUnlink(tmpPath);
+        return res.status(400).json({
+          message: "Maximum 8 documents allowed. Remove one to add another.",
+        });
+      }
+
+      finalized = finalizePartnerKycFile(
+        tmpPath,
+        partner.id,
+        originalName,
+        req.file.mimetype
+      );
+      if (!finalized) {
+        await conn.rollback();
+        return res.status(400).json({
+          message: "Invalid or unsupported file content (PDF/JPG/PNG/WebP only)",
+        });
+      }
+
+      const docId = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const entry = {
+        id: docId,
+        type: docType || "other",
+        name: originalName,
+        storedName: finalized.storedName,
+        // Authenticated download path (not a public static URL)
+        url: `/app/tutoring-partners/me/kyc-docs/${docId}/file`,
+        uploadedAt: new Date().toISOString(),
+      };
+      docs.push(entry);
+      await conn.query(
+        `UPDATE tutoring_partner_profiles SET kyc_docs_json = ? WHERE tutoring_partner_id = ?`,
+        [JSON.stringify(docs), partner.id]
+      );
+      await conn.commit();
+      return res.json({
+        success: true,
+        document: entry,
+        documents: docs,
+        message: "Document uploaded",
       });
+    } catch (txErr) {
+      try {
+        await conn.rollback();
+      } catch (_) {
+        /* ignore */
+      }
+      if (finalized?.absolutePath) safeUnlink(finalized.absolutePath);
+      safeUnlink(tmpPath);
+      throw txErr;
+    } finally {
+      conn.release();
     }
-    const entry = {
-      id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      type: docType || "other",
-      name: originalName,
-      url: fileUrl,
-      uploadedAt: new Date().toISOString(),
-    };
-    docs.push(entry);
-    await mysqlcon.promise().query(
-      `UPDATE tutoring_partner_profiles SET kyc_docs_json = ? WHERE tutoring_partner_id = ?`,
-      [JSON.stringify(docs), partner.id]
-    );
-    return res.json({
-      success: true,
-      document: entry,
-      documents: docs,
-      message: "Document uploaded",
-    });
   } catch (err) {
-    console.error("TP uploadKycDocument:", err);
+    safeUnlink(tmpPath);
+    console.error("TP uploadKycDocument:", err?.message || err);
     return res.status(500).json({ message: "Internal Server Error" });
   }
 };
@@ -414,31 +482,115 @@ const uploadKycDocument = async (req, res) => {
 const removeKycDocument = async (req, res) => {
   try {
     await ensureTutoringPartnerTables();
-    if (req.user?.role !== ROLE) {
-      return res.status(403).json({ message: "Tutoring Partner only" });
-    }
-    const partner = await loadPartner(req.user.id);
-    if (!partner) return res.status(404).json({ message: "Not found" });
-    if (["Suspended", "Rejected"].includes(partner.status)) {
-      return res.status(403).json({
-        message: "Account cannot be updated in this status",
-      });
-    }
     const docId = String(req.params?.docId || req.body?.id || "").trim();
+    if (!docId || docId.length > 128 || /[\\/]/.test(docId)) {
+      return res.status(400).json({ message: "Document id required" });
+    }
+
+    let partnerId = null;
+    if (req.user?.role === ROLE) {
+      const partner = await loadPartner(req.user.id);
+      if (!partner) return res.status(404).json({ message: "Not found" });
+      if (["Suspended", "Rejected"].includes(partner.status)) {
+        return res.status(403).json({
+          message: "Account cannot be updated in this status",
+        });
+      }
+      partnerId = partner.id;
+    } else if (isAdminUser(req.user)) {
+      partnerId = Number(req.params?.partnerId || req.body?.partnerId);
+      if (!partnerId) {
+        return res.status(400).json({ message: "Partner id required" });
+      }
+    } else {
+      return res.status(403).json({ message: "Forbidden" });
+    }
+
+    const profile = await loadProfile(partnerId);
+    if (!profile) return res.status(404).json({ message: "Not found" });
+    const allDocs = parseKycDocs(profile.kyc_docs_json);
+    const target = findDocInList(allDocs, docId);
+    if (!target) {
+      return res.status(404).json({ message: "Document not found" });
+    }
+
+    const diskPath = resolveKycDiskPath(target);
+    const docs = allDocs.filter((d) => String(d.id) !== String(docId));
+    await mysqlcon.promise().query(
+      `UPDATE tutoring_partner_profiles SET kyc_docs_json = ? WHERE tutoring_partner_id = ?`,
+      [JSON.stringify(docs), partnerId]
+    );
+    // Remove file after DB update; missing file is OK
+    if (diskPath) safeUnlink(diskPath);
+
+    return res.json({
+      success: true,
+      documents: docs,
+      message: "Document removed",
+    });
+  } catch (err) {
+    console.error("TP removeKycDocument:", err?.message || err);
+    return res.status(500).json({ message: "Internal Server Error" });
+  }
+};
+
+/**
+ * Authenticated KYC download — owner or admin/superadmin.
+ * Authorization is based on DB doc id ownership, not client-supplied paths.
+ */
+const downloadKycDocument = async (req, res) => {
+  try {
+    await ensureTutoringPartnerTables();
+    const docId = String(req.params?.docId || "").trim();
     if (!docId) {
       return res.status(400).json({ message: "Document id required" });
     }
+
+    let partnerId = null;
+    if (req.user?.role === ROLE) {
+      partnerId = req.user.id;
+    } else if (isAdminUser(req.user)) {
+      partnerId = Number(req.params?.partnerId);
+      if (!partnerId) {
+        return res.status(400).json({ message: "Partner id required" });
+      }
+    } else {
+      return res.status(403).json({ message: "Forbidden" });
+    }
+
+    const partner = await loadPartner(partnerId);
+    if (!partner) return res.status(404).json({ message: "Not found" });
+
+    // Partner may only download own docs
+    if (req.user?.role === ROLE && Number(req.user.id) !== Number(partner.id)) {
+      return res.status(403).json({ message: "Forbidden" });
+    }
+
     const profile = await loadProfile(partner.id);
-    const docs = parseKycDocs(profile?.kyc_docs_json).filter(
-      (d) => String(d.id) !== docId
+    const docs = parseKycDocs(profile?.kyc_docs_json);
+    const doc = findDocInList(docs, docId);
+    if (!doc) {
+      return res.status(404).json({ message: "Document not found" });
+    }
+
+    const diskPath = resolveKycDiskPath(doc);
+    if (!diskPath) {
+      return res.status(404).json({ message: "File not found" });
+    }
+
+    const downloadName = String(doc.name || path.basename(diskPath))
+      .replace(/[\r\n"]/g, "")
+      .slice(0, 180);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Type", contentTypeForPath(diskPath));
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${downloadName.replace(/"/g, "")}"`
     );
-    await mysqlcon.promise().query(
-      `UPDATE tutoring_partner_profiles SET kyc_docs_json = ? WHERE tutoring_partner_id = ?`,
-      [JSON.stringify(docs), partner.id]
-    );
-    return res.json({ success: true, documents: docs, message: "Document removed" });
+    res.setHeader("Cache-Control", "private, no-store");
+    return fs.createReadStream(diskPath).pipe(res);
   } catch (err) {
-    console.error("TP removeKycDocument:", err);
+    console.error("TP downloadKycDocument:", err?.message || err);
     return res.status(500).json({ message: "Internal Server Error" });
   }
 };
@@ -1246,6 +1398,7 @@ module.exports = {
   ROLE,
   uploadKycDocument,
   removeKycDocument,
+  downloadKycDocument,
   signup,
   sendOtp,
   verifyOtp,

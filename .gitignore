@@ -24,6 +24,7 @@ index.js.save.1
 .cursor/
 _tmp_*.js
 /uploads/
+/private/
 /scratch/
 
 # misc

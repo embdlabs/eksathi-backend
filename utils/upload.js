@@ -16,19 +16,24 @@ const slugOptions = {
   trim: true,
 };
 
-// Create upload directories
+const {
+  ensurePrivateKycDir,
+  isAllowedUploadMeta,
+  detectFileKind,
+  kindMatchesMeta,
+  safeUnlink,
+  buildStoredFilename,
+} = require("./partnerKycStorage");
+
+// Create upload directories (KYC lives under private/, not public uploads/)
 const createUploadFolders = () => {
-  const folders = [
-    "tmp",
-    "uploads/profile",
-    "uploads/products",
-    "uploads/partner-kyc",
-  ];
-  folders.forEach(folder => {
+  const folders = ["tmp", "uploads/profile", "uploads/products"];
+  folders.forEach((folder) => {
     if (!fs.existsSync(folder)) {
       fs.mkdirSync(folder, { recursive: true });
     }
   });
+  ensurePrivateKycDir();
 };
 createUploadFolders();
 
@@ -162,51 +167,66 @@ const ImageReduce = (height, folderName) => {
   };
 };
 
-/** PDF + image docs for Tutoring Partner KYC (no image resize). */
+/** PDF + image docs for Tutoring Partner KYC (tmp only; controller finalizes to private/). */
 const uploadPartnerDoc = multer({
   storage: multer.diskStorage({
     destination: function (req, file, cb) {
       cb(null, "tmp");
     },
     filename: function (req, file, cb) {
-      const ext = path.extname(file.originalname);
-      const nameWithoutExt = path.basename(file.originalname, ext);
-      const slugifiedName = slugify(nameWithoutExt, slugOptions);
-      const who = String(req.user?.id || req.params?.email || "partner")
-        .replace(/[^a-zA-Z0-9_-]/g, "")
-        .slice(0, 24);
-      cb(null, `tp-${who}-${uid(4)}-${slugifiedName}${ext}`);
+      const who = String(req.user?.id || "partner")
+        .replace(/[^0-9]/g, "")
+        .slice(0, 12) || "0";
+      const name =
+        buildStoredFilename(who, file.originalname, file.mimetype) ||
+        `tp-${who}-${uid(8)}.bin`;
+      cb(null, name);
     },
   }),
   limits: {
     fileSize: 5 * 1024 * 1024,
   },
   fileFilter: (req, file, cb) => {
-    const allowedExt = /\.(jpeg|jpg|png|webp|pdf)$/i;
-    const allowedMime =
-      /^(image\/(jpeg|jpg|png|webp)|application\/pdf)$/i.test(file.mimetype) ||
-      allowedExt.test(file.originalname);
-    if (allowedMime) return cb(null, true);
-    cb(new Error("Only PDF or image files (JPG/PNG/WebP) are allowed"));
+    if (!isAllowedUploadMeta(file.originalname, file.mimetype)) {
+      return cb(new Error("Only PDF or image files (JPG/PNG/WebP) are allowed"));
+    }
+    return cb(null, true);
   },
 });
 
-/** Move partner KYC file from tmp → uploads/partner-kyc */
-const savePartnerDoc = (req, res, next) => {
+/**
+ * After multer: verify magic bytes; leave file in tmp for controller.
+ * Does NOT move into a public directory.
+ */
+const validatePartnerDocFile = (req, res, next) => {
   if (!req?.file?.path || !fs.existsSync(req.file.path)) {
     req.file = false;
     return next();
   }
-  const finalPath = path.join("uploads", "partner-kyc", req.file.filename);
-  localFileSave(req.file.path, finalPath, (data) => {
-    req.file = data || false;
-    next();
-  });
+  const kind = detectFileKind(req.file.path);
+  if (!kindMatchesMeta(kind, req.file.originalname, req.file.mimetype)) {
+    safeUnlink(req.file.path);
+    req.file = false;
+    return res.status(400).json({
+      message: "Invalid or unsupported file content (PDF/JPG/PNG/WebP only)",
+    });
+  }
+  return next();
+};
+
+/** @deprecated Kept for import compatibility — no longer publishes KYC under /uploads */
+const savePartnerDoc = (req, res, next) => {
+  // Intentionally a no-op pass-through: controller finalizes into private storage.
+  if (!req?.file?.path || !fs.existsSync(req.file.path)) {
+    req.file = false;
+  }
+  return next();
 };
 
 module.exports = {
   upload,
   ImageReduce,
   uploadPartnerDoc,
+  validatePartnerDocFile,
   savePartnerDoc,
 };

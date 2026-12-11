@@ -145,6 +145,13 @@ app.use(passport.initialize());
 app.use(passport.session());
 
 // Routes
+// KYC docs must never be public — block before static /uploads (order-independent defense)
+app.use("/uploads/partner-kyc", (req, res) => {
+  res.status(404).json({ message: "Not found" });
+});
+app.use("/private", (req, res) => {
+  res.status(404).json({ message: "Not found" });
+});
 app.use("/uploads", express.static("uploads"));
 app.use("/v1", InstitutesRouterV1);
 app.use("/app", MainRouter);
