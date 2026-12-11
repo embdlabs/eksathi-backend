@@ -6,7 +6,12 @@ const {
   optionalRouteVerifierJwt,
   authorizeRole,
 } = require("../service/auth.service");
-const { upload, ImageReduce } = require("../utils/upload");
+const {
+  upload,
+  ImageReduce,
+  uploadPartnerDoc,
+  savePartnerDoc,
+} = require("../utils/upload");
 
 // Auth (public)
 router.post("/auth/signup", ctrl.signup);
@@ -22,6 +27,18 @@ router.put(
   upload.single("logo"),
   ImageReduce(200, "profile"),
   ctrl.uploadLogo
+);
+router.post(
+  "/me/kyc-docs",
+  routeVerifierJwt,
+  uploadPartnerDoc.single("document"),
+  savePartnerDoc,
+  ctrl.uploadKycDocument
+);
+router.delete(
+  "/me/kyc-docs/:docId",
+  routeVerifierJwt,
+  ctrl.removeKycDocument
 );
 router.put("/me/profile", routeVerifierJwt, ctrl.updateProfile);
 router.post("/me/submit-approval", routeVerifierJwt, ctrl.submitForApproval);

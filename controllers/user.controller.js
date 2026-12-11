@@ -4194,6 +4194,9 @@ const filterByCityStateAndCountry = (req, res) => {
       values.push(city, `%${city}%`);
     }
 
+    // Rotate nearby experts so the same city list is not always identical
+    sql += ` ORDER BY RAND()`;
+
     mysqlcon.query(sql, values, (err, rows) => {
       if (err) {
         console.error("DB error: ", err);

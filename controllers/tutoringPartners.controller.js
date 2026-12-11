@@ -340,6 +340,109 @@ const getMe = async (req, res) => {
   }
 };
 
+const parseKycDocs = (raw) => {
+  const list = safeJson(raw, []);
+  return Array.isArray(list) ? list.filter((d) => d && d.url) : [];
+};
+
+/** Append a KYC/business document to partner profile (PDF or image). */
+const uploadKycDocument = async (req, res) => {
+  try {
+    await ensureTutoringPartnerTables();
+    if (req.user?.role !== ROLE) {
+      return res.status(403).json({ message: "Tutoring Partner only" });
+    }
+    const partner = await loadPartner(req.user.id);
+    if (!partner) return res.status(404).json({ message: "Not found" });
+    if (["Suspended", "Rejected"].includes(partner.status)) {
+      return res.status(403).json({
+        message: "Account cannot be updated in this status",
+      });
+    }
+    const fileUrl = req.file?.url || null;
+    if (!fileUrl) {
+      return res.status(400).json({
+        message: "Document file required (PDF or JPG/PNG, max 5MB)",
+      });
+    }
+    const docType = String(req.body?.doc_type || req.body?.type || "other")
+      .trim()
+      .slice(0, 64);
+    const originalName = String(
+      req.body?.original_name || req.file?.filename || "document"
+    ).slice(0, 255);
+
+    let profile = await loadProfile(partner.id);
+    if (!profile) {
+      await mysqlcon.promise().query(
+        `INSERT INTO tutoring_partner_profiles (tutoring_partner_id) VALUES (?)`,
+        [partner.id]
+      );
+      profile = await loadProfile(partner.id);
+    }
+
+    const docs = parseKycDocs(profile?.kyc_docs_json);
+    if (docs.length >= 8) {
+      return res.status(400).json({
+        message: "Maximum 8 documents allowed. Remove one to add another.",
+      });
+    }
+    const entry = {
+      id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      type: docType || "other",
+      name: originalName,
+      url: fileUrl,
+      uploadedAt: new Date().toISOString(),
+    };
+    docs.push(entry);
+    await mysqlcon.promise().query(
+      `UPDATE tutoring_partner_profiles SET kyc_docs_json = ? WHERE tutoring_partner_id = ?`,
+      [JSON.stringify(docs), partner.id]
+    );
+    return res.json({
+      success: true,
+      document: entry,
+      documents: docs,
+      message: "Document uploaded",
+    });
+  } catch (err) {
+    console.error("TP uploadKycDocument:", err);
+    return res.status(500).json({ message: "Internal Server Error" });
+  }
+};
+
+const removeKycDocument = async (req, res) => {
+  try {
+    await ensureTutoringPartnerTables();
+    if (req.user?.role !== ROLE) {
+      return res.status(403).json({ message: "Tutoring Partner only" });
+    }
+    const partner = await loadPartner(req.user.id);
+    if (!partner) return res.status(404).json({ message: "Not found" });
+    if (["Suspended", "Rejected"].includes(partner.status)) {
+      return res.status(403).json({
+        message: "Account cannot be updated in this status",
+      });
+    }
+    const docId = String(req.params?.docId || req.body?.id || "").trim();
+    if (!docId) {
+      return res.status(400).json({ message: "Document id required" });
+    }
+    const profile = await loadProfile(partner.id);
+    const docs = parseKycDocs(profile?.kyc_docs_json).filter(
+      (d) => String(d.id) !== docId
+    );
+    await mysqlcon.promise().query(
+      `UPDATE tutoring_partner_profiles SET kyc_docs_json = ? WHERE tutoring_partner_id = ?`,
+      [JSON.stringify(docs), partner.id]
+    );
+    return res.json({ success: true, documents: docs, message: "Document removed" });
+  } catch (err) {
+    console.error("TP removeKycDocument:", err);
+    return res.status(500).json({ message: "Internal Server Error" });
+  }
+};
+
 /** Logo upload — same pattern as user profile photo (multer + ImageReduce). */
 const uploadLogo = async (req, res) => {
   try {
@@ -497,6 +600,13 @@ const submitForApproval = async (req, res) => {
     if (!profile.gstin && !profile.gst_not_applicable) {
       return res.status(400).json({
         message: "Provide GSTIN or mark GST not applicable",
+      });
+    }
+    const kycDocs = parseKycDocs(profile.kyc_docs_json);
+    if (!kycDocs.length) {
+      return res.status(400).json({
+        message:
+          "Upload at least one business / KYC document before submitting for approval",
       });
     }
     await mysqlcon.promise().query(
@@ -1134,6 +1244,8 @@ const listMyJobs = async (req, res) => {
 
 module.exports = {
   ROLE,
+  uploadKycDocument,
+  removeKycDocument,
   signup,
   sendOtp,
   verifyOtp,

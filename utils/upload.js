@@ -18,7 +18,12 @@ const slugOptions = {
 
 // Create upload directories
 const createUploadFolders = () => {
-  const folders = ['tmp', 'uploads/profile', 'uploads/products'];
+  const folders = [
+    "tmp",
+    "uploads/profile",
+    "uploads/products",
+    "uploads/partner-kyc",
+  ];
   folders.forEach(folder => {
     if (!fs.existsSync(folder)) {
       fs.mkdirSync(folder, { recursive: true });
@@ -157,7 +162,51 @@ const ImageReduce = (height, folderName) => {
   };
 };
 
+/** PDF + image docs for Tutoring Partner KYC (no image resize). */
+const uploadPartnerDoc = multer({
+  storage: multer.diskStorage({
+    destination: function (req, file, cb) {
+      cb(null, "tmp");
+    },
+    filename: function (req, file, cb) {
+      const ext = path.extname(file.originalname);
+      const nameWithoutExt = path.basename(file.originalname, ext);
+      const slugifiedName = slugify(nameWithoutExt, slugOptions);
+      const who = String(req.user?.id || req.params?.email || "partner")
+        .replace(/[^a-zA-Z0-9_-]/g, "")
+        .slice(0, 24);
+      cb(null, `tp-${who}-${uid(4)}-${slugifiedName}${ext}`);
+    },
+  }),
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedExt = /\.(jpeg|jpg|png|webp|pdf)$/i;
+    const allowedMime =
+      /^(image\/(jpeg|jpg|png|webp)|application\/pdf)$/i.test(file.mimetype) ||
+      allowedExt.test(file.originalname);
+    if (allowedMime) return cb(null, true);
+    cb(new Error("Only PDF or image files (JPG/PNG/WebP) are allowed"));
+  },
+});
+
+/** Move partner KYC file from tmp → uploads/partner-kyc */
+const savePartnerDoc = (req, res, next) => {
+  if (!req?.file?.path || !fs.existsSync(req.file.path)) {
+    req.file = false;
+    return next();
+  }
+  const finalPath = path.join("uploads", "partner-kyc", req.file.filename);
+  localFileSave(req.file.path, finalPath, (data) => {
+    req.file = data || false;
+    next();
+  });
+};
+
 module.exports = {
   upload,
-  ImageReduce
+  ImageReduce,
+  uploadPartnerDoc,
+  savePartnerDoc,
 };
