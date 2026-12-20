@@ -709,7 +709,15 @@ const signup = async (req, res) => {
         email: email,
         subject: `Your Verification OTP is ${clientotp}`,
       };
-      sendTemplatedEmail(mailConfig, replacements, "SEND_OTP");
+      const mailed = await sendTemplatedEmail(mailConfig, replacements, "SEND_OTP");
+      const payload = { userCreate, expiry, message: "User SignUp Successfully" };
+      if (!mailed && process.env.NODE_ENV === "development") {
+        console.log(`[local] Signup OTP for ${email}: ${clientotp}`);
+        payload.localOtp = clientotp;
+        payload.message =
+          "User SignUp Successfully. Local email could not be sent, so use the OTP shown on the next screen.";
+      }
+      return res.status(201).json(payload);
     }
 
     return res
@@ -1758,12 +1766,18 @@ const sendOTP = async (req, res) => {
         email: user[0]?.email,
         subject: `Your Eksathi OTP is ${clientotp}`,
       };
-     sendTemplatedEmail(mailConfig, replacements, "SEND_OTP");
-
-      return res.status(200).json({
+      const mailed = await sendTemplatedEmail(mailConfig, replacements, "SEND_OTP");
+      const payload = {
         message: "OTP sent successfully",
         expirationTime: expirationTime.toISOString(),
-      });
+      };
+      if (!mailed && process.env.NODE_ENV === "development") {
+        console.log(`[local] OTP for ${user[0]?.email}: ${clientotp}`);
+        payload.localOtp = clientotp;
+        payload.message =
+          "Local email could not be sent, so use the OTP shown on this page.";
+      }
+      return res.status(200).json(payload);
     });
   } catch (error) {
     console.error(error);

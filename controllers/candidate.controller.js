@@ -3,6 +3,18 @@ const { DataTypes } = require("sequelize");
 const sequelize = require("../model/connection");
 const research = require("../models/research");
 const Skills = require("../models/skills")(sequelize, DataTypes);
+const { flattenSkills } = require("../utils/flattenSkills");
+
+const parseSkillNames = (raw) => flattenSkills(raw);
+
+const loadMergedSkillRows = async (userId) => {
+    const rows = await Skills.findAll({
+        where: { user_id: userId },
+        order: [["id", "ASC"]],
+    });
+    const names = flattenSkills(rows.map((row) => row.skill_name));
+    return { rows, names };
+};
 
 
 const addExperience = async (req, res) => {
@@ -426,9 +438,13 @@ const getUserSkills = (req, res) => {
             if (results.length === 0) {
                 return res.status(404).json({ message: 'User skill not found.' });
             }
+            const normalized = results.map((row) => ({
+                ...row,
+                skill_name: parseSkillNames(row.skill_name),
+            }));
             return res.status(200).json({
                 message: "User skill Found",
-                results
+                results: normalized
             });
         });
     } catch (err) {
@@ -444,33 +460,32 @@ const addSkill = async (req, res) => {
     console.log("Request Body: ", req.body);
 
     try {
-        // Check if the user has an existing skill record
-        const skillRecord = await Skills.findOne({ where: { user_id: id } });
+        const trimmedSkill = String(skill_name || "").trim();
+        if (!trimmedSkill) {
+            return res.status(400).json({ message: "Skill name is required" });
+        }
 
-        if (skillRecord) {
-            const currentSkills = skillRecord.skill_name || []; // Get existing skills
+        // Merge every row for this user onto one record so later adds do not overwrite siblings
+        const { rows, names: currentSkills } = await loadMergedSkillRows(id);
+
+        if (rows.length) {
             console.log("Current skill array: ", currentSkills);
 
-            // Check if the skill already exists in the array
-            if (currentSkills.includes(skill_name)) {
-                return res.status(400).json({ message: `${skill_name} is already in the skill list!` });
+            if (currentSkills.some((name) => name.toLowerCase() === trimmedSkill.toLowerCase())) {
+                return res.status(400).json({ message: `${trimmedSkill} is already in the skill list!` });
             }
 
-            // Add the new skill to the array
-            currentSkills.push(skill_name);
+            currentSkills.push(trimmedSkill);
             console.log("Updated skill array: ", currentSkills);
 
-            // Use raw SQL to update the skill_name array
-            await sequelize.query(
-                `UPDATE skills SET skill_name = :skills WHERE user_id = :userId`,
-                {
-                    replacements: {
-                        skills: JSON.stringify(currentSkills), // Convert to JSON string
-                        userId: id,
-                    },
-                    type: sequelize.QueryTypes.UPDATE,
-                }
-            );
+            await rows[0].update({
+                skill_name: currentSkills,
+                proficiency_level: proficiency_level || rows[0].proficiency_level,
+            });
+            const extraIds = rows.slice(1).map((row) => row.id);
+            if (extraIds.length) {
+                await Skills.destroy({ where: { id: extraIds } });
+            }
 
             try {
               const { congratulateSkill } = require("../service/wallActivity.service");
@@ -478,9 +493,9 @@ const addSkill = async (req, res) => {
             } catch (_) { /* ignore */ }
 
             return res.status(200).json({
-                message: `${skill_name} added successfully`,
+                message: `${trimmedSkill} added successfully`,
                 user_id: id,
-                skill_name,
+                skill_name: trimmedSkill,
                 proficiency_level,
             });
         } else {
@@ -488,7 +503,7 @@ const addSkill = async (req, res) => {
             // Create a new skill entry
             const newSkillRecord = await Skills.create({
                 user_id: id,
-                skill_name: [skill_name], // Initialize with the new skill
+                skill_name: [trimmedSkill], // Initialize with the new skill
                 proficiency_level,
             });
 
@@ -500,7 +515,7 @@ const addSkill = async (req, res) => {
             return res.status(201).json({
                 message: "New skill entry created successfully",
                 user_id: id,
-                skill_name,
+                skill_name: trimmedSkill,
                 proficiency_level,
             });
         }
@@ -543,33 +558,28 @@ const deleteSkill = async (req, res) => {
     console.log("Skill to : ",req.body) // skillToRemove is the skill name
   
     try {
-      // Fetch the user's current skills based on user_id
-      let skillRecord = await Skills.findOne({ 
-        where: { user_id: userId }
-      });
+      const { rows, names: skillArray } = await loadMergedSkillRows(userId);
   
-    //   console.log("skillRecord : ",skillRecord)
-      if (!skillRecord) {
+      if (!rows.length) {
         return res.status(404).json({ message: 'User or skill record not found' });
       }
   
-      // Get the array of skills (skill_name is a JSON array)
-      let skillArray = skillRecord.skill_name || [];
-      console.log("skillArray : ",skillArray)
+      console.log("skillArray : ", skillArray)
 
-  
-      // Check if the skill exists in the array
-      if (!skillArray.includes(skillToRemove)) {
+      const nextSkills = skillArray.filter(
+        (skill) => skill.toLowerCase() !== String(skillToRemove || "").trim().toLowerCase()
+      );
+      if (nextSkills.length === skillArray.length) {
         return res.status(400).json({ message: 'Skill not found' });
       }
   
-      // Remove the skill by name (not by index)
-      skillArray = skillArray.filter(skill => skill !== skillToRemove);
+      await rows[0].update({ skill_name: nextSkills });
+      const extraIds = rows.slice(1).map((row) => row.id);
+      if (extraIds.length) {
+        await Skills.destroy({ where: { id: extraIds } });
+      }
   
-      // Update the database with the modified skill array
-      await skillRecord.update({ skill_name: skillArray });
-  
-      res.status(200).json({ message: 'Skill removed successfully', skillArray });
+      res.status(200).json({ message: 'Skill removed successfully', skillArray: nextSkills });
     } catch (error) {
       console.error("Error deleting skill:", error);
       res.status(500).json({ message: 'Server error' });

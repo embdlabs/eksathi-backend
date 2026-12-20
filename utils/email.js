@@ -75,6 +75,9 @@ const transportOptions = {
   tls: {
     rejectUnauthorized: false,
   },
+  connectionTimeout: 8000,
+  greetingTimeout: 8000,
+  socketTimeout: 10000,
 };
 var transport = nodemailer.createTransport(transportOptions);
 
@@ -89,13 +92,16 @@ let sendEmailService = (toemail, subject, body, fromemail) => {
     subject: subject,
     html: body,
   };
-  transport.sendMail(mailOptions, function (error, info) {
-    if (error) {
-      console.error(error);
-    } else {
+  return transport
+    .sendMail(mailOptions)
+    .then((info) => {
       console.log(info.response);
-    }
-  });
+      return true;
+    })
+    .catch((error) => {
+      console.error(error);
+      return false;
+    });
 };
 
 const sendTemplatedEmail = (
@@ -148,7 +154,7 @@ const sendTemplatedEmail = (
   const source = fs.readFileSync(filePath, "utf-8").toString();
   const template = handlebars.compile(source);
   const htmlToSend = template(replacements);
-  sendEmailService(
+  return sendEmailService(
     emailConfig.email,
     emailConfig.subject,
     htmlToSend,

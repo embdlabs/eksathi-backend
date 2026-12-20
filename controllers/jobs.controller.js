@@ -1888,6 +1888,10 @@ const SearchJob = async (req, res) => {
       queryParams.push(`%${location}%`);
     }
 
+    // Public search matches listing: active jobs only. Expiry is filtered in JS
+    // because MySQL rejects DATETIME compares against '0000-00-00 00:00:00'.
+    whereConditions.push("jd.status = 'active'");
+
     // Combine WHERE conditions
     const whereClause =
       whereConditions.length > 0
@@ -1904,31 +1908,16 @@ const SearchJob = async (req, res) => {
       LEFT JOIN job_categories jc ON jd.job_category_id = jc.id
       ${whereClause}
       ORDER BY jd.createdAt DESC
-      LIMIT ? OFFSET ?
     `;
 
-    queryParams.push(parseInt(limit), offset);
-
-    // Count query for total results
-    const countQuery = `
-      SELECT COUNT(*) as total
-      FROM job_descriptions jd
-      ${whereClause}
-    `;
-
-    const countParams = queryParams.slice(0, -2); // Remove limit and offset for count
-
-    // Execute both queries
     const [jobs] = await mysqlcon.promise().query(query, queryParams);
-    const [countResult] = await mysqlcon
-      .promise()
-      .query(countQuery, countParams);
-
-    const totalJobs = countResult[0].total;
-    const totalPages = Math.ceil(totalJobs / parseInt(limit));
+    const visibleJobs = (jobs || []).filter((job) => !isJobRowExpired(job));
+    const totalJobs = visibleJobs.length;
+    const totalPages = Math.ceil(totalJobs / parseInt(limit)) || 0;
+    const pagedJobs = visibleJobs.slice(offset, offset + parseInt(limit));
 
     // Parse JSON fields for better readability with error handling
-    const formattedJobs = jobs.map((job) => {
+    const formattedJobs = pagedJobs.map((job) => {
       // Helper function to safely parse JSON
       const safeJSONParse = (value, defaultValue) => {
         if (!value) return defaultValue;

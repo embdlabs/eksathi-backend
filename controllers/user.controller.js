@@ -14,6 +14,7 @@ const {
   createUsernameForUser,
   createPasswordForUser,
 } = require("../service/auth.service");
+const { flattenSkills } = require("../utils/flattenSkills");
 const {
   updateUserActivity,
   findExpertise,
@@ -984,6 +985,7 @@ const getUserProfile = async (req, res) => {
       })),
       skills: skillRows.map((skill) => ({
         ...skill,
+        skill_name: flattenSkills(skill.skill_name),
         createdAt: skill.createdAt
           ? new Date(skill.createdAt).toISOString()
           : null,
@@ -1228,7 +1230,7 @@ const getUser = async (req, res) => {
           linkedin: userData.linkedin_link,
         },
       },
-      skills: splitString(userData.skills),
+      skills: flattenSkills(userData.skills),
       educations: splitString(userData.educations),
       certifications: splitString(userData.certifications),
       work_experience: splitString(userData.work_experience),
@@ -1477,7 +1479,7 @@ const getUserByUsername = async (req, res) => {
         last_active: await getLastActive(rows[0].id),
         rating: parseFloat(ratingValue) || 0,
       };
-      user.skills = user.skills ? user.skills.split(", ") : [];
+      user.skills = flattenSkills(user.skills);
       user.educations = user.educations ? user.educations.split(", ") : [];
       user.certifications = user.certifications
         ? user.certifications.split(", ")
