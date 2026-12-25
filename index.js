@@ -136,7 +136,7 @@ app.set("views", path.join(__dirname, "views"));
 
 app.use(
   session({
-    secret: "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",
+    secret: process.env.SESSION_SECRET,
     resave: false,
     saveUninitialized: false,
   }),

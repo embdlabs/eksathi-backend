@@ -19,7 +19,7 @@ const { cachedQuery } = require("../utils/db-cache-wrapper");
 
 const getInstitutes = async (req, res) => {
   try {
-    let cacheKey = "institute_list";
+    let cacheKey = "institute_list_public_v3";
     let ans = await cachedQuery({
       cacheName: "lists",
       cacheKey: cacheKey,
@@ -29,9 +29,8 @@ const getInstitutes = async (req, res) => {
         i.logo, 
         i.username, 
         i.name,
-        i.email,
-        i.mobile, 
         i.status, 
+        p.aboutYou,
         p.address, 
         p.city, 
         p.state, 
@@ -692,12 +691,16 @@ const searchTeachersAndProfessionals = async (req, res) => {
 
     let query = `
       SELECT DISTINCT
-        u.id, u.username, u.email, u.role, u.display_name,
-        u.first_name, u.middle_name, u.last_name, u.location,
-        u.nearestLocation, u.phone, u.bio, u.avatar_url,
-        u.status, u.is_online, u.show_contact_details,
+        u.id, u.username, u.role, u.display_name,
+        u.first_name, u.middle_name, u.last_name,
+        u.bio, u.avatar_url,
         u.subject, u.teaching_method, u.qualification,
-        u.experience, u.rating, u.updatedAt, u.createdAt
+        u.experience, u.rating,
+        JSON_OBJECT(
+          'city', JSON_UNQUOTE(JSON_EXTRACT(u.location, '$.city')),
+          'state', JSON_UNQUOTE(JSON_EXTRACT(u.location, '$.state')),
+          'country', JSON_UNQUOTE(JSON_EXTRACT(u.location, '$.country'))
+        ) AS location
       FROM users u
       LEFT JOIN skills s ON u.id = s.user_id
       WHERE u.role IN ('teacher', 'professional')
@@ -714,7 +717,6 @@ const searchTeachersAndProfessionals = async (req, res) => {
         LOWER(u.middle_name) LIKE LOWER(?) OR
         LOWER(u.display_name) LIKE LOWER(?) OR
         LOWER(u.username) LIKE LOWER(?) OR
-        LOWER(u.email) LIKE LOWER(?) OR
         LOWER(u.bio) LIKE LOWER(?) OR
         LOWER(u.qualification) LIKE LOWER(?) OR
         LOWER(u.teaching_method) LIKE LOWER(?) OR
@@ -728,8 +730,8 @@ const searchTeachersAndProfessionals = async (req, res) => {
         LOWER(s.proficiency_level) LIKE LOWER(?)
       )`;
       const searchPattern = `%${search}%`;
-      // Push the search pattern 17 times (once for each field)
-      for (let i = 0; i < 17; i++) {
+      // Push the search pattern 16 times (once for each field)
+      for (let i = 0; i < 16; i++) {
         params.push(searchPattern);
       }
     }
@@ -761,7 +763,6 @@ const searchTeachersAndProfessionals = async (req, res) => {
         LOWER(u.middle_name) LIKE LOWER(?) OR
         LOWER(u.display_name) LIKE LOWER(?) OR
         LOWER(u.username) LIKE LOWER(?) OR
-        LOWER(u.email) LIKE LOWER(?) OR
         LOWER(u.bio) LIKE LOWER(?) OR
         LOWER(u.qualification) LIKE LOWER(?) OR
         LOWER(u.teaching_method) LIKE LOWER(?) OR
@@ -775,7 +776,7 @@ const searchTeachersAndProfessionals = async (req, res) => {
         LOWER(s.proficiency_level) LIKE LOWER(?)
       )`;
       const searchPattern = `%${search}%`;
-      for (let i = 0; i < 17; i++) {
+      for (let i = 0; i < 16; i++) {
         countParams.push(searchPattern);
       }
     }
@@ -806,29 +807,32 @@ const searchTeachersAndProfessionals = async (req, res) => {
 };
 
 
-const getInstituteWithPagination = async(req,res)=>{
+const getInstituteWithPagination = async (req, res) => {
   try {
-   let { page = 1, limit = 10 } = req.query
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 10));
+    const offset = (page - 1) * limit;
 
-    page = Number(page)
-    limit = Number(limit)
-    const offset = (page - 1) * limit
+    const query = `
+      SELECT
+        i.id, i.logo, i.username, i.name, i.status,
+        p.aboutYou, p.address, p.city, p.state, p.country, p.rating
+      FROM institutes i
+      LEFT JOIN institute_profiles p ON i.id = p.institute_id
+      ORDER BY i.createdAt
+      LIMIT ? OFFSET ?
+    `;
 
-
-    const query = `SELECT i.*,ip.* FROM institutes i LEFT JOIN institute_profiles ip on i.id = ip.institute_id ORDER BY i.createdAt LIMIT ?  OFFSET ?`
-
-    mysqlcon.query(query, [ limit, offset], (err, rows) => {
-      if (err) return res.status(500).json(err)
-
-      res.json({
-        page,
-        count: rows.length,
-        data: rows
-      })
-    })
-
+    mysqlcon.query(query, [limit, offset], (err, rows) => {
+      if (err) {
+        console.error("Institute directory query failed:", err);
+        return res.status(500).json({ message: "Internal Server Error" });
+      }
+      return res.json({ page, count: rows.length, data: rows });
+    });
   } catch (error) {
-    res.status(500).json(err)
+    console.error("Institute directory error:", error);
+    return res.status(500).json({ message: "Internal Server Error" });
   }
 }
 
