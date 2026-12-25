@@ -3,6 +3,7 @@ require("dotenv").config();
 const { Sequelize } = require("sequelize");
 const { logg } = require("../utils/utils");
 const dbConfig = require("../config/config.json");
+const { mysqlAuthOptions } = require("../config/mysqlAuth");
 const env = process.env.NODE_ENV || "development";
 const raw = dbConfig[env] || dbConfig.development;
 
@@ -14,6 +15,7 @@ const host = process.env.DBHOST || raw.host;
 const sequelize = new Sequelize(database, username, password, {
   host,
   dialect: raw.dialect || "mysql",
+  dialectOptions: { ...mysqlAuthOptions },
 });
 
 (async function runSequelize() {

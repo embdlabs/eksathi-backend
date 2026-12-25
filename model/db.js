@@ -41,6 +41,7 @@ const { Sequelize } = require("sequelize");
 require("dotenv").config();
 
 const dbConfig = require("../config/config.json");
+const { mysqlAuthOptions } = require("../config/mysqlAuth");
 const env = process.env.NODE_ENV || "development";
 const config = dbConfig[env] || dbConfig.development;
 
@@ -50,6 +51,7 @@ const poolConfig = {
   user: process.env.DBUSER || config.username,
   password: process.env.DBPASS ?? config.password,
   database: process.env.DBNAME || config.database,
+  ...mysqlAuthOptions,
 };
 
 // Create regular pool
@@ -78,6 +80,7 @@ const configDB = {
   host: DBHOST,
   port: 3306,
   dialect: "mysql",
+  dialectOptions: { ...mysqlAuthOptions },
 };
 
 const sequelize = new Sequelize(DBNAME, DBUSER, DBPASS, configDB);

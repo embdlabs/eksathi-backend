@@ -7,6 +7,7 @@ const {
 } = require("../../service/auth.service");
 const jwt = require("jsonwebtoken");
 const { Sequelize, DataTypes } = require("sequelize");
+const { mysqlAuthOptions } = require("../../config/mysqlAuth");
 const sequelize = new Sequelize(
   process.env.DBNAME,
   process.env.DBUSER,
@@ -16,6 +17,7 @@ const sequelize = new Sequelize(
     dialect: "mysql",
     dialectOptions: {
       connectTimeout: 60000, // 60 seconds timeout
+      ...mysqlAuthOptions,
     },
     logging: console.log,
   }

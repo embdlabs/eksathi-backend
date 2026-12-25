@@ -7,6 +7,7 @@ const process = require('process');
 const basename = path.basename(__filename);
 const env = process.env.NODE_ENV || 'development';
 const raw = require(__dirname + '/../config/config.json')[env] || {};
+const { mysqlAuthOptions } = require('../config/mysqlAuth');
 // Prefer .env (DB*) over config.json so production never boots with null DB
 const config = {
   ...raw,
@@ -15,6 +16,10 @@ const config = {
   password: process.env.DBPASS ?? raw.password,
   database: process.env.DBNAME || raw.database,
   dialect: raw.dialect || 'mysql',
+  dialectOptions: {
+    ...(raw.dialectOptions || {}),
+    ...mysqlAuthOptions,
+  },
 };
 const db = {};
 
